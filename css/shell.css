@@ -1,0 +1,177 @@
+/* The app shell: sidebar, chat and canvas in a shared flex row. */
+
+/* --kb is the on-screen keyboard height (see the visualViewport helper in
+   js/main.js); it stays 0 on desktop and on Chrome, which resizes the layout
+   viewport itself. */
+#app { display: flex; height: calc(100dvh - var(--kb, 0px)); }
+
+/* ------------------------------- sidebar ------------------------------- */
+#sidebar {
+  flex: 0 0 var(--sidebar-w);
+  width: var(--sidebar-w);
+  border-right: 1px solid var(--sidebar-line);
+  background: var(--sidebar);
+  display: flex;
+  flex-direction: column;
+  padding: 10px;
+  gap: 6px;
+  overflow: hidden;
+  transition: flex-basis .2s cubic-bezier(0, 0, .2, 1), width .2s cubic-bezier(0, 0, .2, 1), transform .2s cubic-bezier(0, 0, .2, 1);
+}
+
+/* Collapsed: an icon rail. Only the width animates; paddings are IDENTICAL
+   in both states, so the icon column never moves.
+   Labels fade and are clipped by the sidebar's overflow, llama-ui style;
+   nothing re-justifies or re-pads mid-flight. Desktop only — on narrow
+   screens "collapsed" means the panel slides fully off-canvas instead
+   (see css/responsive.css). */
+@media (min-width: 861px) {
+  #app.side-collapsed #sidebar { flex-basis: var(--rail-w); width: var(--rail-w); scrollbar-gutter: auto; }
+  #app.side-collapsed #sidebar .nl,
+  #app.side-collapsed #sidebar kbd,
+  #app.side-collapsed #sidebar .brand-name,
+  #app.side-collapsed #sidebar .side-label,
+  #app.side-collapsed #sidebar .side-foot .ghost-block span:not(.dot) { opacity: 0; }
+  #app.side-collapsed #sidebar .chat-list { flex: 0 0 0px; min-height: 0; opacity: 0; }
+}
+
+.side-head { display: flex; align-items: center; gap: 6px; min-height: 36px; }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: .3px; min-width: 0; flex: 1; padding-left: 8px; }
+.brand-icon { flex: 0 0 auto; }
+.brand-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The collapse/expand toggle must read as a real button, not a bare glyph:
+   a bordered chip that sits at the far end of the header. */
+.side-head .icon-btn {
+  flex: 0 0 auto;
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+.side-head .icon-btn:hover { border-color: var(--line-strong); }
+
+/* nav items: icon + label, kbd hint pushed right */
+.side-nav { display: flex; flex-direction: column; gap: 2px; }
+/* The chat list is the only section that gives ground, so the sections around
+   it must keep their natural heights. */
+.side-head, .side-search, .side-nav, .side-foot { flex: 0 0 auto; }
+.nav-item {
+  display: flex; align-items: center; gap: 4px;
+  border-radius: var(--radius);
+  padding: 8px;
+  color: var(--muted-fg);
+  font-size: 14px; font-weight: 500;
+  transition: background .15s, color .15s;
+}
+.nav-item:hover { background: var(--secondary); color: var(--fg); }
+.nav-item .ni { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.nav-item .ni i { font-size: 18px; flex: 0 0 auto; }
+.nav-item .nl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* labels/hints fade while the sidebar width animates; the clip comes free
+   from #sidebar's overflow:hidden */
+.nav-item .nl, .nav-item kbd, .brand-name, .side-label,
+.side-foot .ghost-block span:not(.dot) { transition: opacity .15s ease; }
+.nav-item kbd + kbd { margin-left: -4px; }
+
+/* inline chat search, replaces the nav block while open */
+.side-search { display: flex; flex-direction: column; gap: 6px; }
+.ss-box {
+  display: flex; align-items: center; gap: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 7px 10px;
+}
+.ss-box i { font-size: 15px; color: var(--muted-fg); flex: 0 0 auto; }
+.ss-box input { flex: 1; min-width: 0; background: none; border: 0; outline: none; font-size: 14px; }
+
+.side-label { font-size: 11px; text-transform: uppercase; letter-spacing: .8px; color: var(--fg-faint); padding: 8px 8px 0; }
+
+/* min-height:0 so the list can shrink below the height of its rows — the flex
+   default (auto) would make it as tall as the chat count and #sidebar's
+   overflow:hidden would clip the end off, leaving chats nobody can reach.
+   scrollbar-gutter:stable keeps the row width constant when the scrollbar
+   appears; the rail collapse below depends on horizontal padding only. */
+.chat-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding-bottom: 4px; scrollbar-gutter: stable; transition: flex .2s cubic-bezier(0, 0, .2, 1), opacity .15s ease; }
+.chat-item { display: flex; align-items: center; gap: 6px; padding: 8px; border-radius: var(--radius); color: var(--muted-fg); cursor: pointer; }
+.chat-item:hover { background: var(--secondary); color: var(--fg); }
+.chat-item.active { background: var(--secondary); color: var(--fg); }
+.chat-item .t { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
+.chat-item .chat-running { flex: 0 0 auto; color: var(--fg); font-size: 13px; }
+.chat-item .del { opacity: 0; color: var(--fg-faint); padding: 2px 5px; border-radius: 6px; }
+.chat-item:hover .del, .chat-item:focus-within .del { opacity: 1; }
+.chat-item .del:hover { color: var(--danger); }
+.chat-empty { padding: 10px 8px; font-size: 12.5px; color: var(--fg-faint); }
+.chat-list .empty-note { padding: 8px; font-size: 12.5px; color: var(--fg-faint); }
+
+/* Short windows (devtools docked at the bottom, a laptop with a menu bar): the
+   head, the 8 nav rows, the "Chats" label and the footer alone are about as
+   tall as the viewport, so the chat list is left with a couple of pixels and
+   #sidebar's overflow:hidden clips the chats (and the footer) out of reach.
+   Below this height the chrome is squeezed (icon rows, paddings, the kbd hints
+   get dropped) so the list keeps a real, scrollable strip of its own, and the
+   sidebar becomes a second scroller so the footer can always be reached.
+
+   Vertical measurements only — the rail collapse above centres its icons from
+   these elements' horizontal padding, which is left alone. */
+@media (max-height: 700px) {
+  #sidebar { padding: 8px 10px 6px; gap: 5px; overflow-y: auto; scrollbar-gutter: stable; overscroll-behavior: contain; }
+  #sidebar .side-head, #sidebar .side-search, #sidebar .side-nav, #sidebar .side-label, #sidebar .side-foot { flex: 0 0 auto; }
+  #sidebar .side-head { min-height: 28px; }
+  #sidebar .nav-item { padding: 4px 8px; font-size: 12.5px; }
+  #sidebar .nav-item .ni { gap: 8px; }
+  #sidebar .nav-item .ni i { font-size: 16px; }
+  #sidebar .nav-item kbd { display: none; }
+  #sidebar .side-label { padding-top: 6px; }
+  #sidebar .side-foot { padding-top: 6px; }
+  #sidebar .side-foot .ghost-block { height: 34px; padding-top: 5px; padding-bottom: 5px; }
+  #sidebar .chat-item { padding: 6px 8px; }
+  #sidebar .chat-item .del { padding-top: 1px; padding-bottom: 1px; }
+  /* A strip of ~2 chat rows that scrolls on its own; flex-grow still lets it
+     take the rest of a not-very-short window. min-height:0 keeps the sidebar
+     itself scrollable when the squeezed chrome no longer fits. */
+  .chat-list { flex: 1 1 74px; min-height: 74px; }
+  /* Collapsed rail: the list is hidden, so it must not reserve the 74px strip
+     (equal specificity, so this later rule is what wins). The rail is a scroll
+     container only when its icon rows overflow. */
+  #app.side-collapsed #sidebar .chat-list { flex: 0 0 0px; min-height: 0; opacity: 0; }
+}
+
+.side-foot {
+  margin-top: auto;
+  border-top: 1px solid var(--sidebar-line);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ghost-block {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; text-align: left;
+  border-radius: var(--radius); padding: 8px;
+  color: var(--muted-fg); font-size: 13px;
+  transition: background .15s;
+}
+.ghost-block:hover { background: var(--secondary); color: var(--fg); }
+.ghost-block span:not(.dot) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); flex: 0 0 auto; }
+.dot.on { background: var(--ok); }
+.dot.idle { background: var(--fg-faint); }
+.dot.err { background: var(--danger); }
+
+/* --------------------------------- main --------------------------------- */
+#main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+
+#topbar {
+  display: flex; align-items: center; gap: 10px;
+  padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+}
+.chat-title {
+  flex: 1; min-width: 0; background: transparent; border: 1px solid transparent;
+  border-radius: var(--radius); padding: 6px 8px; font-weight: 600; font-size: 15px;
+}
+.chat-title:hover, .chat-title:focus { border-color: var(--line); background: var(--card); outline: none; }
+/* the hamburger is mobile-only (re-enabled in responsive.css) */
+#openSidebar { display: none; }
+
+#scrim { position: fixed; inset: 0; background: oklch(0% 0 0 / .5); z-index: 20; display: none; }

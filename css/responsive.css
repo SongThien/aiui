@@ -1,0 +1,148 @@
+/* Responsive rules, kept apart from the component files:
+   - below 1100px the canvas becomes a full-screen sheet (keep in sync with
+     canvasWide in js/canvas.js)
+   - below 861px the sidebar leaves the flex row and slides in as an overlay
+   - touch screens reveal hover-only controls and drop the double-tap delay */
+
+@media (max-width: 1099px) {
+  #canvas { position: fixed; top: 0; right: 0; left: 0; bottom: var(--kb, 0px); z-index: 45; width: 100%; border-left: 0; box-shadow: 0 0 50px oklch(0% 0 0 / .6); }
+  /* A sheet has no edge to grab and is already full width, so both the handle
+     and the full-screen button are dead weight. */
+  #canvas .canvas-grip, #canvasFull { display: none; }
+}
+
+@media (max-width: 860px) {
+  /* sidebar: off-canvas panel over the chat; "collapsed" hides it entirely */
+  #sidebar { position: fixed; top: 0; left: 0; bottom: var(--kb, 0px); z-index: 30; flex-basis: var(--sidebar-w); width: min(var(--sidebar-w), 85vw); padding: calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom)); box-shadow: var(--shadow-md); }
+  #app.side-collapsed #sidebar { transform: translateX(-100%); }
+  #app:not(.side-collapsed) #scrim { display: block; }
+  /* the hamburger is the only opener on mobile (the panel is off-canvas);
+     the in-nav #sideToggle still closes the panel from inside it */
+  #app.side-collapsed #openSidebar, #openSidebar { display: grid; }
+
+  .grid2, .mcp-form .grid2 { grid-template-columns: 1fr; }
+  .thread-inner { padding: 16px 12px 28px; gap: 18px; }
+  .turn { gap: 18px; }
+  /* the empty state (unlike message rows) sits straight in #thread with no
+     .thread-inner padding — give its text and suggestion cards air so they
+     don't hug the screen edges */
+  .empty { padding: 0 20px; }
+
+  /* Keep the title and both chat actions visible on the same row. */
+  #topbar {
+    display: grid; align-items: center; column-gap: 8px;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    grid-template-areas: "menu title export clear";
+    padding: calc(8px + env(safe-area-inset-top)) 10px 8px;
+  }
+  #openSidebar { grid-area: menu; }
+  .chat-title { grid-area: title; }
+  #exportChat { grid-area: export; }
+  #clearChat { grid-area: clear; }
+
+  /* 16px stops iOS Safari from zooming the whole page when a field is focused */
+  #input, .chat-title, .field input, .field select, .field textarea,
+  #systemPrompt, .canvas-code, .msg-edit, .pop-search input, .ss-box input,
+  .mdl-prov, .cap-ctx { font-size: 16px; }
+  .msg-edit-hint { display: none; }
+
+  #composer { padding: 0 10px calc(10px + env(safe-area-inset-bottom)); }
+  .composer-panel { padding: 8px 10px 6px; border-radius: var(--radius-lg); }
+  .composer-input textarea { max-height: 132px; padding: 6px 4px; }
+  /* Hold the bar to one row: the reasoning pill goes icon-only (the label
+     returns — class "set" from stampActiveProvider — when an effort is chosen),
+     and no wrapping, so the model pill shrinks with an ellipsis instead of
+     pushing Send onto a second row. */
+  .composer-bar { flex-wrap: nowrap; }
+  #reasonPill:not(.set) #reasonLabel { display: none; }
+  .model-pill { min-width: 0; }
+  .bar-btn, .model-pill { height: 38px; }
+  .agent-picker { padding-left: 5px; }
+  .agent-picker select { height: 36px; font-size: 16px; }
+  #btnSend, #btnBusySend, #btnStop { width: 40px; height: 40px; }
+  .composer-hint { font-size: 11px; padding: 6px 4px 0; }
+  .composer-hint { gap: 6px; }
+  #capsHint { gap: 7px; }
+  .composer-context { gap: 4px; }
+  .hint-compact { padding-inline: 5px; }
+  /* the meter keeps its used/total ratio on the narrow bar: the message count
+     and the trimmed note fold away (the tooltip keeps both), and the meter
+     itself refuses to shrink — the capabilities hint to its left absorbs the
+     squeeze with its own ellipsis */
+  #tokenHint { flex: 0 0 auto; }
+  #tokenHint .t-msgs, #tokenHint .t-trim { display: none; }
+  #attachments .att { max-width: calc(100vw - 56px); }
+  .pop { left: 0; right: 0; width: auto; }
+
+  .icon-btn { width: 36px; height: 36px; }
+  .chat-item { padding: 2px 8px 2px 12px; }
+  .chat-item .t { min-height: 40px; }
+  .chat-item .del { padding: 8px 10px; }
+  .msg-head .act button { width: 32px; height: 32px; }
+  .msg { gap: 10px; }
+  .avatar { flex: 0 0 26px; width: 26px; height: 26px; font-size: 12px; }
+  .pics img, .pics video { max-width: min(240px, 46vw); }
+
+  /* settings / models / mcp: full-screen sheet; the category rail becomes a
+     horizontal strip above the body */
+  .modal { padding: 0; bottom: var(--kb, 0px); }
+  .sheet { width: 100%; max-height: 100%; border-radius: 0; border: 0; }
+  .sheet-split { flex-direction: column; }
+  .cat-rail { flex: 0 0 auto; flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 8px 10px; }
+  .cat-rail button { flex: 0 0 auto; padding: 10px 12px; }
+  .cat-rail button span { white-space: nowrap; }
+  .sheet-head { padding: 12px 14px; }
+  .sheet-body { padding: 14px 14px calc(14px + env(safe-area-inset-bottom)); }
+  .sheet-foot { padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); }
+  #models .sheet { height: 100%; }
+  #models .sheet-head { padding-top: calc(12px + env(safe-area-inset-top)); }
+  .mdl-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 10px 14px; }
+  .mdl-bar .ss-box, #mdlProv { grid-column: 1 / -1; max-width: none; width: 100%; }
+  .mdl-bar .ss-box { min-height: 44px; padding-right: 1px; }
+  #mdlClearSearch, .mdl-prov, .mdl-filters .flt, .mdl-row .mdl-use, .mdl-row .cap-ctx { min-height: 40px; }
+  #mdlClearSearch { width: 40px; }
+  .mdl-filters .flt { width: 38px; }
+  #mdlCtx { min-width: 0; }
+  .mdl-head, .mdl-row { grid-template-columns: minmax(0, 1fr) 70px 62px 64px; gap: 8px; padding: 9px 14px; }
+  .mdl-row .mdl-use { padding-inline: 5px; }
+  .mdl-nm { gap: 4px; }
+  .mdl-nm b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .mdl-nm .cap-chip { min-width: 26px; min-height: 28px; justify-content: center; }
+  .mdl-list { min-height: 0; }
+
+  /* canvas sheet */
+  .canvas-head { padding: calc(8px + env(safe-area-inset-top)) 10px 8px; }
+  .canvas-foot { padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); }
+  .canvas-hint { display: none; }
+  #canvas .sm { padding: 9px 13px; font-size: 13px; }
+  .engine-sel { padding: 7px 8px; font-size: 13px; }
+
+  /* A full-screen sheet's dividers stop short of the screen edges — inset to
+     the 14px content margin the sheet rules above use — so they read as
+     separators instead of bleeding bezel-to-bezel. The bands keep their
+     full-width background; only the rule is inset (via ::after / ::before,
+     which need the parent positioned). */
+  .sheet-head, .sheet-foot, .mdl-bar, .cat-rail { position: relative; }
+  .sheet-head, .mdl-bar, .cat-rail { border-bottom: 0; }
+  .sheet-foot { border-top: 0; }
+  .sheet-head::after, .mdl-bar::after, .cat-rail::after,
+  .sheet-foot::before {
+    content: ''; position: absolute; left: 14px; right: 14px;
+    height: 1px; background: var(--line); pointer-events: none;
+  }
+  .sheet-head::after, .mdl-bar::after, .cat-rail::after { bottom: 0; }
+  .sheet-foot::before { top: 0; }
+
+  #toasts { left: 12px; right: 12px; bottom: calc(14px + env(safe-area-inset-bottom)); transform: none; align-items: center; }
+  body:has(#models:not(.hidden)) #toasts { z-index: 59; }
+  .toast { width: 100%; max-width: none; }
+  #notices { left: 12px; right: 12px; transform: none; width: auto; }
+}
+
+/* Touch screens have no hover, so anything revealed on hover is just shown, and
+   the small controls get the double-tap-zoom delay removed. */
+@media (hover: none) {
+  .msg-head .act, .content pre .copy, .chat-item .del { opacity: 1; }
+  .msg-head .act button, .content pre .copy, #attachments .att .x, .chat-item .del,
+  .nav-item, .empty .sugs button, .prov-list button, .mcp-list button, .mdl-row { touch-action: manipulation; }
+}

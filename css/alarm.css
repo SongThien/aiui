@@ -1,0 +1,62 @@
+/* Alarms — the hook manager. A list of watches above, the editor below, in the
+   same sheet as the MCP panel so the two feel like one settings surface. */
+
+.alarm-list { display: flex; flex-direction: column; margin-bottom: 14px; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.alarm-empty { padding: 14px 12px; }
+.alarm-empty code { font-family: var(--mono); font-size: 11.5px; background: var(--secondary); padding: 1px 5px; border-radius: 5px; }
+
+.alarm-item { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.alarm-item:last-child { border-bottom: 0; }
+.alarm-item .ai-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.alarm-item .ai-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.alarm-item .nm { font-weight: 600; flex: 0 0 auto; }
+.alarm-item .ai-tool {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: 11.5px; color: var(--fg-faint);
+}
+.alarm-item .ai-sub { font-size: 12px; color: var(--muted-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alarm-item .ai-meta { font-size: 11.5px; color: var(--fg-faint); font-variant-numeric: tabular-nums; }
+.alarm-item.off { opacity: .55; }
+.alarm-item.bad .nm { color: var(--danger); }
+.alarm-item > .ghost { padding: 4px 10px; flex: 0 0 auto; }
+
+.alarm-item .switch { position: relative; flex: 0 0 auto; display: inline-grid; cursor: pointer; }
+.alarm-item .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.alarm-item .switch i { width: 30px; height: 18px; border-radius: 9px; background: var(--line-strong); position: relative; transition: background .15s; }
+.alarm-item .switch i::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.alarm-item .switch input:checked + i { background: var(--primary); }
+.alarm-item .switch input:checked + i::after { transform: translateX(12px); }
+
+/* the master switch above the list */
+.alarm-bar {
+  display: flex; align-items: center; gap: 10px; margin: 0 0 12px;
+  padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--radius); font-size: 12.5px; color: var(--muted-fg);
+}
+.alarm-bar .grow { flex: 1 1 auto; }
+.alarm-bar .switch { position: relative; display: inline-grid; flex: 0 0 auto; cursor: pointer; }
+.alarm-bar .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.alarm-bar .switch i { width: 30px; height: 18px; border-radius: 9px; background: var(--line-strong); position: relative; transition: background .15s; }
+.alarm-bar .switch i::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.alarm-bar .switch input:checked + i { background: var(--primary); }
+.alarm-bar .switch input:checked + i::after { transform: translateX(12px); }
+
+/* the editor */
+.alarm-form .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.alarm-form .field { margin: 0 0 12px; }
+.alarm-form .field.wide { grid-column: 1 / -1; }
+.alarm-form .field small { display: block; font-size: 11.5px; color: var(--fg-faint); margin-top: 4px; }
+.alarm-form .row { display: flex; align-items: center; gap: 10px; }
+.alarm-form .row .grow { flex: 1 1 auto; }
+.alarm-form .check { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted-fg); cursor: pointer; padding-bottom: 12px; }
+.alarm-form .check input { width: auto; margin: 0; }
+#alarmNextRun { margin: 0 0 12px; }
+/* section headings — the same concern grouping the tool schema uses */
+.alarm-sec { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; color: var(--fg-faint); margin: 14px 0 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.alarm-sec em { font-style: normal; font-weight: 400; text-transform: none; letter-spacing: normal; }
+.alarm-sec:first-of-type { margin-top: 6px; }
+
+@media (max-width: 720px) {
+  .alarm-item { flex-wrap: wrap; }
+  .alarm-item .ai-main { flex: 1 1 100%; }
+  .alarm-form .grid2 { grid-template-columns: 1fr; }
+}

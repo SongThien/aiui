@@ -1,0 +1,40 @@
+/* Notifications: sticky notices (failed / retrying / waiting) under the topbar,
+   and transient toasts at the bottom. JS: util.js notify()/dismiss()/toast(). */
+
+#notices {
+  position: fixed; top: 68px; left: 50%; transform: translateX(-50%); z-index: 81;
+  display: flex; flex-direction: column; gap: 8px;
+  width: min(560px, calc(100vw - 24px)); pointer-events: none;
+}
+.notice {
+  pointer-events: auto; display: flex; align-items: flex-start; gap: 10px;
+  background: var(--popover); border: 1px solid var(--line); border-left: 3px solid var(--muted-fg);
+  border-radius: var(--radius-lg); padding: 10px 12px; font-size: 13px; line-height: 1.45;
+  box-shadow: var(--shadow-lg); animation: notice-in .16s ease-out;
+}
+.notice .nicon { flex: 0 0 auto; font-size: 17px; line-height: 1.35; color: var(--muted-fg); }
+.notice .nbody { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.notice .nbody b { font-size: 12.5px; color: var(--fg); }
+.notice .nbody span { color: var(--muted-fg); overflow-wrap: anywhere; }
+.notice .nx { flex: 0 0 auto; color: var(--fg-faint); font-size: 15px; padding: 2px 5px; border-radius: 6px; }
+.notice .nx:hover { color: var(--fg); background: var(--secondary); }
+.notice.err { border-left-color: var(--danger); }
+.notice.err .nicon { color: var(--danger); }
+.notice.warn { border-left-color: var(--warn); }
+.notice.warn .nicon { color: var(--warn); }
+.notice.ok { border-left-color: var(--ok); }
+.notice.ok .nicon { color: var(--ok); }
+.notice.retry .nicon { animation: notice-spin 1s linear infinite; }
+@keyframes notice-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+@keyframes notice-spin { to { transform: rotate(360deg); } }
+
+#toasts {
+  position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+  display: flex; flex-direction: column; gap: 8px; z-index: 80; pointer-events: none;
+}
+.toast {
+  background: var(--popover); border: 1px solid var(--line); border-left: 3px solid var(--muted-fg);
+  border-radius: var(--radius); padding: 10px 14px; font-size: 13px;
+  box-shadow: var(--shadow-lg); max-width: 520px; animation: notice-in .16s ease-out;
+}
+.toast.err { border-left-color: var(--danger); }

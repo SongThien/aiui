@@ -1,0 +1,442 @@
+/* The chat thread: empty state, message rows, markdown content, thinking and
+   tool-call cards, context-usage markers. */
+
+#thread { flex: 1; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: smooth; }
+.thread-inner { max-width: var(--thread-w); margin: 0 auto; padding: 26px 20px 40px; display: flex; flex-direction: column; gap: 22px; }
+
+#thread.has-turn-navigation .thread-inner { padding-inline-start: 38px; }
+.turn-navigation { position: absolute; inset-inline-start: 6px; z-index: 2; }
+.turn-navigation[hidden] { display: none; }
+.turn-navigation-list { position: relative; display: grid; width: 28px; overflow: auto; scrollbar-width: none; overscroll-behavior: contain; }
+.turn-navigation-marker { position: relative; display: grid; place-items: center start; height: 12px; padding: 0 4px; border-radius: 4px; }
+.turn-navigation-marker::after { content: ''; width: 7px; height: 2px; border-radius: 2px; background: var(--fg-faint); opacity: .55; transition: width .22s ease-out, opacity .22s ease-out, background-color .22s ease-out; }
+.turn-navigation-marker:is(:hover, :focus-visible)::after { width: 16px; opacity: .9; }
+.turn-navigation-marker[aria-current]::after { background: var(--fg); opacity: 1; }
+.turn-navigation-marker[aria-current]:is(:hover, :focus-visible)::after { width: 21px; }
+.turn-navigation-marker.bookmarked::before { content: ''; position: absolute; inset-inline-end: 2px; top: calc(50% - 1.5px); width: 3px; height: 3px; border-radius: 50%; background: var(--primary); }
+.turn-navigation-preview {
+  position: absolute; inset-inline-start: 100%; width: min(320px, var(--turn-preview-width, 42vw)); padding: 9px 11px;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-md);
+  opacity: 0; visibility: hidden; pointer-events: none; transform: translateX(12px) scale(.97); transform-origin: left center;
+  transition: opacity .26s ease-out, transform .26s cubic-bezier(.2, .7, .2, 1), visibility 0s linear .26s;
+}
+.turn-navigation-preview.open { opacity: 1; visibility: visible; pointer-events: auto; transform: none; transition-delay: 0s; }
+.turn-navigation-preview.open.moving { transition: opacity .26s ease-out, transform .26s ease-out, top .22s cubic-bezier(.2, .7, .2, 1); }
+.turn-navigation-header { display: flex; align-items: flex-start; gap: 8px; }
+.turn-navigation-title, .turn-navigation-excerpt { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.turn-navigation-title { flex: 1; font-size: 13px; font-weight: 650; -webkit-line-clamp: 1; }
+.turn-navigation-excerpt { font-size: 12px; color: var(--muted-fg); margin-top: 4px; -webkit-line-clamp: 3; }
+.turn-navigation-bookmark { display: grid; place-items: center; flex: 0 0 18px; height: 18px; padding: 0; border-radius: 4px; color: var(--fg-faint); }
+.turn-navigation-bookmark:hover { color: var(--fg); }
+.turn-navigation-bookmark[aria-pressed='true'] { color: var(--primary); }
+@media (pointer: coarse) { .turn-navigation-marker { height: 28px; } }
+@media (prefers-reduced-motion: reduce) {
+  .turn-navigation-marker::after, .turn-navigation-preview, .turn-navigation-preview.open.moving { transition: none; }
+}
+
+.empty { text-align: center; color: var(--fg-faint); margin: 12vh auto 0; max-width: 460px; }
+.empty h1 { font-size: 26px; color: var(--fg); margin: 0 0 8px; font-weight: 650; }
+.empty p { margin: 0 0 22px; }
+.empty .sugs { display: grid; gap: 8px; }
+.empty .sugs button { border: 1px solid var(--line); background: var(--card); border-radius: var(--radius-lg); padding: 11px 14px; color: var(--muted-fg); text-align: left; }
+.empty .sugs button:hover { border-color: var(--line-strong); color: var(--fg); }
+
+/* ------------------------------ message rows ------------------------------ */
+.msg { display: flex; gap: 14px; align-items: flex-start; }
+.avatar {
+  flex: 0 0 30px; width: 30px; height: 30px; border-radius: var(--radius);
+  display: grid; place-items: center; font-size: 14px; margin-top: 2px;
+  background: var(--secondary); border: 1px solid var(--line);
+}
+.msg.user .avatar { background: var(--user-bubble); }
+.msg.assistant .avatar { background: var(--primary); color: var(--primary-fg); border-color: transparent; }
+.msg.tool .avatar { background: var(--secondary); color: var(--warn); }
+.msg-body { flex: 1; min-width: 0; }
+
+/* -------------------------------------------------- turn grouping ---------
+   A turn is one user message plus everything the model did after it, so the
+   wrapper groups the question with its reply and keeps them in one block. The
+   question is not pinned: it scrolls away with the thread like any other row. */
+.turn { display: flex; flex-direction: column; gap: 22px; }
+.msg-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-faint); margin-bottom: 3px; }
+.msg-head .who { font-weight: 650; color: var(--muted-fg); font-size: 13px; }
+.msg-head .summary-cache { display: inline-flex; align-items: center; color: var(--fg-faint); font-size: 13px; }
+.msg-head .summary-cache i { font-size: 14px; line-height: 1; }
+.context-summary-dialog {
+  width: min(680px, calc(100% - 32px)); max-height: calc(100dvh - 32px);
+  margin: auto; padding: 18px; border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg); background: var(--card); color: var(--fg);
+}
+.context-summary-dialog::backdrop { background: rgb(0 0 0 / .55); }
+.context-summary-dialog h2 { margin: 0 0 12px; font-size: 16px; }
+.context-summary-content {
+  display: block; width: 100%; max-height: 62dvh; overflow: auto;
+  padding: 10px; background: var(--input); color: var(--fg);
+  border: 1px solid var(--line); border-radius: var(--radius);
+  white-space: pre-wrap; overflow-wrap: anywhere; font: inherit;
+}
+textarea.context-summary-content { height: min(46dvh, 360px); resize: vertical; }
+.context-summary-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.msg-head .act { opacity: 0; display: flex; gap: 2px; }
+.msg:hover .msg-head .act { opacity: 1; }
+.msg-head .act button { display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border-radius: 6px; color: var(--fg-faint); font-size: 14px; }
+.msg-head .act button i[class^='ri-'] { font-size: 15px; line-height: 1; }
+.msg-head .act button:hover { background: var(--secondary); color: var(--fg); }
+.msg-head .act button.on { background: var(--secondary); color: var(--fg); }
+.msg-head .act button.del:hover { background: oklch(70.4% .191 22.216 / .14); color: var(--danger); }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+/* generation statistics line (Display → show stats) */
+.msg-stats { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; font-size: 11.5px; color: var(--fg-faint); font-family: var(--mono); }
+.msg-stats span { white-space: nowrap; }
+.turn-stats { font-size: 11px; color: var(--fg-faint); font-family: var(--mono); margin: 2px 0 6px; }
+
+/* ------------------------------ markdown ------------------------------ */
+.content { word-wrap: break-word; overflow-wrap: anywhere; }
+.content p { margin: 0 0 10px; }
+.content p:last-child { margin-bottom: 0; }
+.content h1, .content h2, .content h3 { margin: 16px 0 8px; line-height: 1.3; }
+.content h1 { font-size: 20px; } .content h2 { font-size: 17px; } .content h3 { font-size: 15px; }
+.content ul, .content ol { margin: 0 0 10px; padding-left: 22px; }
+.content li { margin: 3px 0; }
+.content a { color: var(--fg); text-decoration: underline; text-underline-offset: 2px; }
+.content code { font-family: var(--mono); font-size: 13px; background: var(--secondary); padding: 1.5px 5px; border-radius: 5px; }
+.content pre {
+  background: var(--code-bg); color: var(--code-fg);
+  border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 12px 14px; overflow-x: auto; margin: 0 0 12px; position: relative;
+}
+.content pre code { background: none; padding: 0; font-size: 12.8px; line-height: 1.55; display: block; }
+.content pre .copy { position: absolute; top: 7px; right: 8px; font-size: 11px; color: var(--muted-fg); padding: 3px 7px; border-radius: 6px; background: var(--secondary); opacity: 0; }
+.content pre:hover .copy { opacity: 1; }
+/* Display → full height code blocks: drop the 320px cap on tool/output panes */
+.content blockquote { margin: 0 0 10px; padding: 4px 12px; border-left: 3px solid var(--line-strong); color: var(--muted-fg); }
+.content .katex { font-size: 1.05em; }
+.content .katex-display { margin: 10px 0 12px; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
+.content table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 0 0 12px; font-size: 13.5px; }
+.content th, .content td { border: 1px solid var(--line); padding: 6px 10px; }
+.content th { background: var(--secondary); }
+.content hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+
+.msg.user .content { background: var(--user-bubble); border-radius: var(--radius-lg); padding: 10px 14px; display: inline-block; max-width: 100%; }
+.msg .content.plain { white-space: pre-wrap; }   /* plain text keeps your line breaks */
+
+/* Inline editor shown in place of a user turn's text */
+.msg-edit-box { margin-top: 4px; }
+.msg-edit {
+  width: 100%; box-sizing: border-box; min-height: 78px; resize: vertical;
+  background: var(--card); color: var(--fg); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 10px 12px; font: inherit; font-size: 14px; line-height: 1.55;
+}
+.msg-edit:focus { outline: none; border-color: var(--ring); }
+.msg-edit-row { display: flex; align-items: center; gap: 7px; margin-top: 8px; }
+.msg-edit-hint { font-size: 11.5px; color: var(--fg-faint); }
+
+/* ------------------------------ attachments ------------------------------ */
+.pics { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.pics img, .pics video { max-width: 240px; max-height: 200px; border-radius: var(--radius); border: 1px solid var(--line); background: #000; }
+.pics img { cursor: zoom-in; }
+.pics audio { max-width: 300px; }
+/* a rendered image inside a tool card (canvas__render) lines up with the
+   input/output blocks above it: same 12px inset, no outer margin */
+.tool-item .pics { margin-bottom: 0; padding: 0 12px 10px; }
+.file-chip { display: inline-flex; gap: 6px; align-items: center; background: var(--secondary); border: 1px solid var(--line); border-radius: var(--radius); padding: 5px 10px; font-size: 13px; color: var(--muted-fg); }
+.att i[class^='ri-'], .file-chip i[class^='ri-'] { font-size: 15px; line-height: 1; color: var(--muted-fg); }
+
+/* ------------------- media a tool returned to the model -------------------
+   Only the reference is in the chat; the bytes are in this browser's media
+   store, so a row is filled in when the record arrives. */
+.tool-item .tool-media { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 10px; }
+.tool-media audio { max-width: 320px; }
+.tool-media video { max-width: 320px; max-height: 200px; border-radius: var(--radius); border: 1px solid var(--line); background: #000; }
+.tool-media .file-chip { cursor: pointer; }
+.tool-media .file-chip:hover { border-color: var(--ring); color: var(--fg); }
+.tool-media .file-chip em { font-style: normal; color: var(--fg-faint); font-size: 12px; }
+.tool-media .file-chip.gone { opacity: .65; cursor: default; }
+/* an aiui-media:// link the model quoted back into its answer */
+a[data-media] { color: var(--accent); text-decoration: none; border-bottom: 1px dashed currentColor; cursor: pointer; white-space: nowrap; }
+a[data-media]:hover { border-bottom-style: solid; }
+a[data-media] i[class^='ri-'] { font-size: 13px; vertical-align: -1px; opacity: .8; }
+/* an image the model quoted back as markdown: shown inline, in the answer, at a
+   size that reads as part of the text (it fills in from the store, so the
+   empty box is the placeholder for the moment before the bytes arrive) */
+.md-img { display: inline-block; vertical-align: top; max-width: min(420px, 100%); max-height: 320px; border-radius: var(--radius); border: 1px solid var(--line); background: #000; cursor: zoom-in; }
+.md-img:not([src]) { width: 200px; height: 110px; background: var(--secondary); }
+/* the same spelling quoted for audio/video: a real player in the answer, and
+   the empty box stands in until the record tells the placeholder what it is */
+.md-media { display: inline-block; width: 200px; height: 110px; background: var(--secondary); border-radius: var(--radius); border: 1px solid var(--line); }
+.md-media-player { display: block; max-width: min(420px, 100%); margin: 2px 0; vertical-align: top; }
+.md-media-player.audio { max-width: min(360px, 100%); height: 44px; }
+.md-media-player.video { max-height: 320px; border-radius: var(--radius); border: 1px solid var(--line); background: #000; }
+
+/* --------------------- thinking + tool-call foldouts --------------------- */
+.tools { border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--card); margin: 4px 0 10px; overflow: hidden; }
+.tools > summary { padding: 8px 12px; cursor: pointer; font-size: 13px; color: var(--muted-fg); display: flex; gap: 8px; align-items: center; list-style: none; }
+.tools > summary::-webkit-details-marker { display: none; }
+.tools > summary::before { content: '▸'; color: var(--fg-faint); font-size: 12px; }
+.tools[open] > summary::before { content: '▾'; }
+.tools > summary .ticon { font-size: 13px; }
+.tools > summary .tlabel { color: var(--fg); font-weight: 600; }
+.tools .titems { border-top: 1px solid var(--line); }
+
+.thinking { border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--card); margin: 4px 0 10px; overflow: hidden; }
+.thinking > summary { padding: 8px 12px; cursor: pointer; font-size: 13px; color: var(--muted-fg); display: flex; gap: 8px; align-items: center; list-style: none; }
+.thinking > summary::-webkit-details-marker { display: none; }
+.thinking > summary::before { content: '▸'; color: var(--fg-faint); font-size: 12px; }
+.thinking[open] > summary::before { content: '▾'; }
+.thinking > summary .ticon { font-size: 13px; }
+.thinking > summary .tlabel { color: var(--fg); font-weight: 600; }
+/* Inline preview shown only while collapsed: first line of reasoning / tool input */
+.thinking > summary .tval, .tool-name .tval { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-family: var(--mono); color: var(--muted-fg); }
+details[open] > summary .tval { display: none; }
+/* the call's name is what the row is about, so it keeps its full width and the
+   argument preview is the only part that gets clipped: a zero basis means the
+   preview starts from nothing and can never take room away from the name */
+.tool-name .tval { flex: 1 1 0; }
+.thinking > pre { margin: 0; padding: 8px 12px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 12.5px; font-style: italic; color: var(--muted-fg); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+.thinking .tmd { padding: 8px 12px; border-top: 1px solid var(--line); font-size: 13px; font-style: italic; color: var(--muted-fg); max-height: 320px; overflow: auto; }
+/* Display → full height code blocks */
+#thread.full-code .thinking > pre, #thread.full-code .tool-item .kv pre { max-height: none; }
+
+/* Each call is its own collapsed <details>, inline in the message flow */
+.tool-item { border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--card); margin: 8px 0; overflow: hidden; }
+.tools .titems > .tool-item { border: 0; border-top: 1px solid var(--line); border-radius: 0; margin: 0; }
+.tools .titems > .tool-item:first-child { border-top: 0; }
+.tool-item > summary { padding: 8px 12px; cursor: pointer; list-style: none; }
+.tool-item > summary::-webkit-details-marker { display: none; }
+.tool-item > summary:hover { background: var(--secondary); }
+.tool-item[open] > summary { border-bottom: 1px solid var(--line); }
+.tool-item > summary::before { content: '▸'; color: var(--fg-faint); font-size: 11px; margin-right: 7px; }
+.tool-item[open] > summary::before { content: '▾'; }
+.tool-item.error { color: var(--danger); }
+.tool-item.error pre { color: var(--danger); }
+.tool-item > pre { margin: 0; padding: 8px 12px; }
+.tool-name { display: flex; gap: 8px; align-items: center; }
+.canvas-call-preview { flex: none; padding: 3px 8px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--card); color: var(--fg); font-size: 11px; cursor: pointer; }
+.canvas-call-preview:hover { background: var(--secondary); }
+.tool-item[open] .tool-name { margin-bottom: 6px; }
+.tool-name code { font-family: var(--mono); font-size: 12.5px; font-weight: 600; color: var(--fg); }
+.tool-item .kv { padding: 0 12px 10px; }
+.tool-item .kv > span { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--fg-faint); margin-bottom: 3px; }
+.tool-item .kv pre { margin: 0; padding: 8px 10px; background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--radius); font-family: var(--mono); font-size: 12.3px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+.tool-item .kv.running pre { color: var(--fg-faint); }
+.tool-approval { margin: 8px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--card); }
+.tool-approval pre { margin: 8px 0; padding: 8px; border-radius: var(--radius); background: var(--code-bg); max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* -------- squashed run container (finished assistant turns) -------- */
+/* One collapsed strip: "Completed in 12m 34s · 45 tool calls". All the
+   reasoning, intermediate text and tool cards of the turn live inside it;
+   the final answer renders below it, outside. */
+.run { border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--card); margin: 4px 0 10px; overflow: hidden; }
+.run > summary { padding: 8px 12px; cursor: pointer; font-size: 13px; color: var(--muted-fg); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; list-style: none; }
+.run > summary::-webkit-details-marker { display: none; }
+.run > summary::before { content: '▸'; color: var(--fg-faint); font-size: 12px; }
+.run[open] > summary::before { content: '▾'; }
+.run > summary:hover { background: var(--secondary); }
+.run > summary .ticon { font-size: 13px; }
+.run > summary .tlabel { color: var(--fg); font-weight: 600; }
+.run-inner { border-top: 1px solid var(--line); background: var(--secondary); padding: 8px 10px 10px; }
+/* inside the fold: flush sub-cards, evenly spaced */
+.run-inner > * { margin: 0; }
+.run-inner > * + * { margin-top: 8px; }
+.run-inner > .thinking, .run-inner > .tools { background: var(--card); }
+.run-inner > .tool-item { background: var(--card); }
+/* intermediate (non-final) text reads a touch dimmer than the answer below */
+.run-inner > .content { font-size: 13.5px; color: var(--muted-fg); border-left: 2px solid var(--line-strong); padding-left: 10px; }
+.run-inner + .content { margin-top: 4px; }
+/* the strip of a turn that is still running: a spinner in place of the history
+   icon says the work behind it is in progress, not finished */
+.run.live > summary .ticon i { display: inline-block; animation: run-spin 1.1s linear infinite; }
+@keyframes run-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .run.live > summary .ticon i { animation: none; } }
+.run > summary .badge[hidden] { display: none; }
+
+/* ---------------- flat steps (Display → Compact thinking & tool calls) ----------------
+   The same foldouts without the boxes: ~12px one-line rows, the disclosure
+   chevron pushed to the right end, and an indent rail for whatever a summary
+   opens — the shape VS Code uses for its tool activity. Scoped to
+   html.compact-steps, which applyUiPrefs() sets from settings.compactSteps, so
+   turning the setting off restores the cards above untouched. */
+html.compact-steps .run, html.compact-steps .thinking, html.compact-steps .tools, html.compact-steps .tool-item {
+  border: 0; background: none; border-radius: 0; margin: 2px 0; overflow: visible;
+}
+html.compact-steps .run > summary, html.compact-steps .thinking > summary,
+html.compact-steps .tools > summary, html.compact-steps .tool-item > summary {
+  padding: 2px 6px; border-radius: 5px; gap: 6px; flex-wrap: nowrap; font-size: 12px; line-height: 1.7;
+}
+html.compact-steps .run > summary:hover, html.compact-steps .thinking > summary:hover,
+html.compact-steps .tools > summary:hover, html.compact-steps .tool-item > summary:hover { background: var(--secondary); }
+html.compact-steps .run > summary::before, html.compact-steps .thinking > summary::before,
+html.compact-steps .tools > summary::before, html.compact-steps .tool-item > summary::before { content: none; }
+/* the chevron belongs at the row's right edge, not in front of the label */
+html.compact-steps .run > summary::after, html.compact-steps .thinking > summary::after,
+html.compact-steps .tools > summary::after, html.compact-steps .tool-item > summary::after {
+  content: '\203A'; flex: none; margin-left: auto; padding-left: 10px; font-size: 14px; line-height: 1; color: var(--fg-faint);
+}
+html.compact-steps .run[open] > summary::after, html.compact-steps .thinking[open] > summary::after,
+html.compact-steps .tools[open] > summary::after, html.compact-steps .tool-item[open] > summary::after { transform: rotate(90deg); }
+html.compact-steps .run > summary .tlabel, html.compact-steps .thinking > summary .tlabel,
+html.compact-steps .tools > summary .tlabel { color: var(--muted-fg); font-weight: 500; }
+html.compact-steps .run > summary .ticon, html.compact-steps .thinking > summary .ticon,
+html.compact-steps .tools > summary .ticon { font-size: 12px; opacity: .8; }
+html.compact-steps .thinking > summary .tval, html.compact-steps .tool-name .tval { font-size: 11.5px; opacity: .75; }
+/* nested rows hang off a rail instead of inside a card */
+html.compact-steps .run-inner { border: 0; border-left: 1px solid var(--line); background: none; padding: 2px 0 2px 12px; margin: 2px 0 4px; }
+html.compact-steps .run-inner > * + * { margin-top: 3px; }
+html.compact-steps .run-inner > .thinking, html.compact-steps .run-inner > .tools,
+html.compact-steps .run-inner > .tool-item { background: none; }
+html.compact-steps .run-inner > .content { font-size: 12.5px; padding-left: 8px; }
+html.compact-steps .run-inner + .content { margin-top: 2px; }
+html.compact-steps .tools .titems { border-top: 0; border-left: 1px solid var(--line); padding-left: 12px; }
+html.compact-steps .tools .titems > .tool-item { border: 0; margin: 2px 0; }
+html.compact-steps .tool-item[open] > summary { border-bottom: 0; }
+html.compact-steps .tool-name { gap: 6px; }
+html.compact-steps .tool-item[open] .tool-name { margin-bottom: 4px; }
+html.compact-steps .tool-name code { font-size: 11.5px; font-weight: 600; padding: 0; border: 0; background: none; flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html.compact-steps .run > summary .badge, html.compact-steps .tools > summary .badge,
+html.compact-steps .tool-name .badge { font-size: 10px; padding: 1px 7px; flex: none; }
+/* the running/ok/stopped state reads as trailing text, not a pill; a failure
+   stays a coloured pill so it cannot be missed */
+html.compact-steps .tool-name .badge:not(.err) { background: none; border-color: transparent; color: var(--fg-faint); padding: 0 4px; }
+/* opened content: the same text a step smaller, inset under the rail */
+html.compact-steps .thinking > pre, html.compact-steps .thinking .tmd { border-top: 0; padding: 2px 6px 4px 14px; font-size: 11.5px; line-height: 1.6; max-height: 220px; }
+html.compact-steps .tool-item .kv { padding: 0 6px 6px 14px; }
+html.compact-steps .tool-item .kv > span { font-size: 10px; margin-bottom: 2px; }
+html.compact-steps .tool-item .kv pre { font-size: 11.5px; padding: 6px 8px; max-height: 220px; }
+html.compact-steps .tool-item .pics, html.compact-steps .tool-item .tool-media { padding: 0 6px 6px 14px; }
+html.compact-steps .rounds-cap { font-size: 12px; padding: 6px 10px; margin: 6px 0; }
+
+.badge { font-size: 11px; padding: 2px 7px; border-radius: 20px; background: var(--secondary); border: 1px solid var(--line); color: var(--muted-fg); }
+.badge.err { color: var(--danger); border-color: oklch(70.4% .191 22.216 / .4); background: oklch(70.4% .191 22.216 / .1); }
+.badge.hint { color: var(--fg); border-color: var(--line-strong); }
+
+.rounds-cap { font-size: 12.5px; color: var(--muted-fg); background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px; margin: 8px 0; }
+.rounds-cap.ask { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.rounds-cap.ask button { padding: 4px 12px; }
+.rounds-cap.ask .rounds-skip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted-fg); cursor: pointer; user-select: none; }
+.rounds-cap.ask .rounds-skip input { accent-color: var(--accent); margin: 0; cursor: pointer; }
+/* The answer to the pause, in the note itself — the head-row Continue is
+   hover-only, so the note has to carry the button where the run stopped. */
+.rounds-cap .cont { display: inline-block; margin: 8px 0 0 6px; padding: 4px 12px; }
+/* Continue belongs to an idle chat: while a turn is in flight the newest
+   assistant message is the one being streamed, so there is nothing to carry on
+   from. body.run-active is set by setBusy (js/state.js). */
+body.run-active .msg-head .act .cont { display: none; }
+
+.typing { display: inline-flex; gap: 4px; padding: 6px 0; }
+.typing i { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-faint); animation: blink 1.3s infinite; }
+.typing i:nth-child(2) { animation-delay: .2s; } .typing i:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 0%, 60%, 100% { opacity: .25; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-3px); } }
+
+/* ------------------------- context usage markers ------------------------- */
+/* Turns covered by the context summary: still readable, no longer sent. */
+.msg.compacted { opacity: .42; }
+.msg.compacted:hover { opacity: .85; }
+.ctx-divider { display: flex; align-items: center; gap: 10px; margin: 2px 0 16px; color: var(--fg-faint); font-size: 11.5px; }
+.ctx-divider::before, .ctx-divider::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.ctx-divider .lbl { white-space: nowrap; }
+.ctx-divider button { font-size: 11px; padding: 4px 9px; }
+.ctx-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; margin: 4px 0 16px; padding: 9px 12px; border: 1px dashed oklch(76% .14 85 / .45); border-radius: var(--radius); color: var(--warn); font-size: 12.5px; }
+.ctx-bar button { font-size: 11.5px; padding: 5px 10px; color: var(--muted-fg); }
+
+.load-earlier-turns {
+  display: block;
+  margin: 0 auto 1rem;
+}
+
+.context-panel {
+  width: min(940px, calc(100% - 32px));
+  padding: 0;
+  overflow: hidden;
+  box-shadow: var(--shadow-lg);
+}
+.context-panel[open] { display: flex; flex-direction: column; }
+.context-panel-head {
+  display: flex; flex: none; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 12px 18px 12px 22px; border-bottom: 1px solid var(--line);
+}
+.context-panel-head h2 { margin: 0; font-size: 18px; font-weight: 650; }
+.context-panel-close { font-size: 23px; line-height: 1; }
+.context-panel-status {
+  flex: none; padding: 8px 22px; border-bottom: 1px solid var(--line);
+  background: var(--secondary); color: var(--muted-fg); font-size: 13px; overflow-wrap: anywhere;
+}
+.context-panel-layout { display: grid; min-height: 0; }
+.context-panel-layout.has-entries {
+  grid-template-columns: minmax(190px, 25%) minmax(0, 1fr);
+  height: min(560px, 67dvh);
+}
+.context-panel-picker {
+  min-height: 0; overflow: auto; overscroll-behavior: contain;
+  padding: 12px 10px; background: var(--sidebar); border-inline-end: 1px solid var(--line);
+}
+.context-panel-picker select { display: none; }
+.context-panel-list { display: grid; gap: 3px; }
+.context-panel-entry {
+  display: grid; gap: 4px; padding: 9px 10px; text-align: start;
+  border: 1px solid transparent; border-radius: var(--radius); font-size: 13px; overflow-wrap: anywhere;
+}
+.context-panel-entry small { color: var(--muted-fg); font-size: 11.5px; }
+.context-panel-entry:not(:disabled):hover { background: var(--secondary); }
+.context-panel-entry[aria-current] { background: var(--secondary); border-color: var(--line-strong); font-weight: 600; }
+.context-panel-entry[aria-current] small { font-weight: 400; }
+.context-panel-entry:focus-visible { outline-offset: -2px; }
+.context-panel-entry:disabled { cursor: default; opacity: .65; }
+.context-panel-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.context-panel-detail { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 20px 22px; }
+.context-panel-title { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 12px; margin-bottom: 16px; }
+.context-panel-title h3 { margin: 0; font-size: 17px; font-weight: 650; overflow-wrap: anywhere; }
+.context-panel-kind {
+  padding: 3px 8px; border-radius: 99px; background: var(--secondary);
+  color: var(--muted-fg); font-size: 11.5px; line-height: 1.4;
+}
+.context-panel-kind[data-kind='raw'] { color: var(--ok); }
+.context-panel-kind[data-kind='omitted'] { color: var(--warn); }
+.context-panel-detail p { margin: 0 0 14px; color: var(--muted-fg); font-size: 13px; }
+.context-panel-text h3 { margin: 0 0 8px; color: var(--muted-fg); font-size: 12px; font-weight: 600; }
+.context-panel-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.context-panel .context-summary-content {
+  margin: 0; max-height: 40dvh; padding: 14px 16px;
+  background: var(--sidebar); font-size: 13.5px; line-height: 1.65;
+}
+.context-panel-comparison + p { margin-top: 10px; }
+.context-panel-sources { margin-top: 18px; border-top: 1px solid var(--line); }
+.context-panel-sources > summary { padding: 11px 0; cursor: pointer; font-size: 13px; color: var(--muted-fg); }
+.context-panel-sources > summary:hover { color: var(--fg); }
+.context-panel-links { display: grid; gap: 2px; }
+.context-panel-links button {
+  padding: 8px 10px; border-radius: var(--radius); font-size: 12px;
+  color: var(--muted-fg); text-align: start; overflow-wrap: anywhere;
+}
+.context-panel-links button:not(:disabled):hover, .context-panel-links .on { background: var(--secondary); color: var(--fg); }
+.context-panel-links button:disabled { cursor: default; opacity: .65; }
+.context-panel .context-summary-actions {
+  flex: none; flex-wrap: wrap; margin: 0; padding: 12px 22px; border-top: 1px solid var(--line);
+}
+.context-panel .context-summary-actions:empty { display: none; }
+.context-panel .context-summary-actions > button { min-height: 34px; padding: 6px 11px; font-size: 12px; }
+.context-panel-empty {
+  display: grid; justify-items: center; gap: 10px; padding: 40px 16px;
+  text-align: center; color: var(--muted-fg);
+}
+.context-panel-empty i { font-size: 26px; }
+.context-panel-empty p { margin: 0; }
+.context-link { color: var(--muted-fg); }
+.context-link[data-context-round] { display: block; margin: 4px 0; text-align: left; }
+.context-link:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+@media (max-width: 640px) {
+  .context-panel { width: calc(100% - 20px); max-height: calc(100dvh - 20px); }
+  .context-panel-head { padding: 8px 12px 8px 16px; }
+  .context-panel-layout.has-entries { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); height: 70dvh; }
+  .context-panel-picker { padding: 10px 14px; border-inline-end: 0; border-bottom: 1px solid var(--line); }
+  .context-panel-list { display: none; }
+  .context-panel-picker select {
+    display: block; width: 100%; min-height: 36px; padding: 5px 8px; background: var(--card);
+    border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 14px;
+  }
+  .context-panel-detail { padding: 14px; }
+  .context-panel-title { margin-bottom: 12px; }
+  .context-panel .context-summary-actions { padding: 10px 14px; }
+  .context-panel-comparison { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .context-panel-comparison .context-summary-content { max-height: 24dvh; }
+}

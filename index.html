@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>AIUI — multimodal chat playground</title>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/shell.css">
+<link rel="stylesheet" href="css/thread.css">
+<link rel="stylesheet" href="css/composer.css">
+<link rel="stylesheet" href="css/modal.css">
+<link rel="stylesheet" href="css/canvas.css">
+<link rel="stylesheet" href="css/alarm.css">
+<link rel="stylesheet" href="css/notify.css">
+<link rel="stylesheet" href="css/responsive.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/remixicon@4.5.0/fonts/remixicon.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJ0aWxlIiB4Mj0iMSIgeTI9IjEiIGdyYWRpZW50VW5pdHM9Im9iamVjdEJvdW5kaW5nQm94Ij48c3RvcCBzdG9wLWNvbG9yPSIjNTE0N2NlIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMjE0Y2EwIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3QgeD0iMiIgeT0iMiIgd2lkdGg9IjYwIiBoZWlnaHQ9IjYwIiByeD0iMTYiIGZpbGw9InVybCgjdGlsZSkiLz48cGF0aCBkPSJNMTUgNDYgMjggMjAgNDEgNDZNMjAgMzZoMTYiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSI1LjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxwYXRoIGQ9Ik00NiAxMmMxLjIgNS40IDIuNiA2LjggOCA4LTUuNCAxLjItNi44IDIuNi04IDgtMS4yLTUuNC0yLjYtNi44LTgtOCA1LjQtMS4yIDYuOC0yLjYgOC04WiIgZmlsbD0iI2E4ZjNlZCIvPjwvc3ZnPg==">
+</head>
+<body>
+<form id="loginForm" hidden>
+  <h1>Sign in to AIUI</h1>
+  <label>Username <input name="username" autocomplete="username" required></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+  <button type="submit">Sign in</button>
+  <p id="loginStatus" role="status"></p>
+</form>
+<div id="app" inert>
+
+  <!-- ------------------------------ sidebar ------------------------------ -->
+  <!-- An icon rail when collapsed, a labelled panel with keyboard hints when
+       open. The nav block
+       swaps for an inline search box while you are searching chats. -->
+  <aside id="sidebar">
+    <div class="side-head">
+      <span class="brand"><img class="brand-icon" src="/favicon.ico?v=2" width="24" height="24" alt=""><span class="brand-name">AIUI</span></span>
+    </div>
+
+    <nav class="side-nav" id="sideNav">
+      <button id="sideToggle" class="nav-item" title="Collapse navigation"><span class="ni"><i class="ri-sidebar-fold-line"></i><span class="nl">Collapse</span></span></button>
+      <button id="newChat" class="nav-item"><span class="ni"><i class="ri-add-line"></i><span class="nl">New chat</span></span><kbd>Ctrl</kbd><kbd>O</kbd></button>
+      <button id="openSearch" class="nav-item"><span class="ni"><i class="ri-search-line"></i><span class="nl">Search</span></span><kbd>Ctrl</kbd><kbd>K</kbd></button>
+      <button id="openModels" class="nav-item"><span class="ni"><i class="ri-stack-line"></i><span class="nl">Models</span></span></button>
+      <button id="openMcp" class="nav-item"><span class="ni"><i class="ri-plug-line"></i><span class="nl">MCP</span></span></button>
+      <button id="openAlarms" class="nav-item"><span class="ni"><i class="ri-alarm-warning-line"></i><span class="nl">Alarms</span></span></button>
+      <button id="openGallery" class="nav-item"><span class="ni"><i class="ri-image-2-line"></i><span class="nl">Media</span></span></button>
+      <button id="openSettings" class="nav-item"><span class="ni"><i class="ri-settings-3-line"></i><span class="nl">Settings</span></span></button>
+    </nav>
+
+    <div class="side-search hidden" id="sideSearch">
+      <span class="ss-box"><i class="ri-search-line"></i><input id="chatSearch" placeholder="Search chats…" spellcheck="false"></span>
+      <button id="closeSearch" class="nav-item"><span class="ni"><i class="ri-close-line"></i><span class="nl">Close</span></span></button>
+    </div>
+
+    <div class="side-label">Chats</div>
+    <div id="chatList" class="chat-list"></div>
+
+    <div class="side-foot">
+      <button id="footProvider" class="ghost-block" title="Provider in use — open settings"><span class="dot" id="providerDot"></span><span id="providerName">No provider</span></button>
+      <button id="logout" class="nav-item" title="Sign out" aria-label="Sign out" hidden><span class="ni"><i class="ri-logout-box-r-line" aria-hidden="true"></i><span class="nl">Sign out</span></span></button>
+    </div>
+  </aside>
+
+  <!-- ------------------------------- main ------------------------------- -->
+  <main id="main">
+    <header id="topbar">
+      <button id="openSidebar" class="icon-btn" title="Show sidebar"><i class="ri-menu-line"></i></button>
+      <input id="chatTitle" class="chat-title" aria-label="Chat title" placeholder="Untitled chat" spellcheck="false">
+      <button id="exportChat" class="icon-btn" title="Export this chat — messages, tool calls, media"><i class="ri-download-2-line"></i></button>
+      <button id="clearChat" class="icon-btn" title="Delete this chat"><i class="ri-delete-bin-line"></i></button>
+    </header>
+
+    <div id="thread"></div>
+
+    <!-- ----------------------------- composer ----------------------------- -->
+    <!-- One translucent rounded panel: the text on top, the controls in a row
+         underneath (add / mic on the left, reasoning + model pill and send on
+         the right), the way the llama.cpp WebUI lays its composer out. -->
+    <div id="composer">
+      <div class="composer-inner">
+        <ul id="followUps" class="follow-ups hidden" aria-label="Waiting messages" aria-live="polite"></ul>
+        <div id="attachments"></div>
+        <div class="composer-panel">
+          <div class="composer-input"><textarea id="input" name="prompt" autocomplete="off" rows="1" placeholder="Type a message…"></textarea></div>
+          <div class="composer-bar">
+            <button id="btnAttach" class="bar-btn round" title="Attach files (image, audio, video, PDF, text…)"><i class="ri-add-line"></i></button>
+            <button id="btnAudio" class="bar-btn" title="Record audio"><i class="ri-mic-line"></i></button>
+            <button id="btnCanvas" class="bar-btn hidden" title="Show the canvas document"><i class="ri-layout-2-line"></i></button>
+            <span class="grow"></span>
+            <label class="agent-picker" title="Choose an agent for this chat">
+              <i class="ri-robot-2-line" aria-hidden="true"></i><select id="chatAgent" aria-label="Chat agent"></select>
+            </label>
+            <button id="reasonPill" class="bar-btn" title="Reasoning effort"><i class="ri-lightbulb-flash-line"></i><span id="reasonLabel">Default</span></button>
+            <button id="modelPill" class="model-pill" title="Pick a model"><span id="modelLabel">no model</span><span id="modelCtxBadge" class="ctx-badge hidden"></span><i class="ri-arrow-down-s-line"></i></button>
+            <button id="btnSend" class="round send" title="Send"><i class="ri-arrow-up-line"></i></button>
+            <button id="btnBusySend" class="round send hidden" type="button" aria-label="Send message while the model is working" aria-haspopup="menu" aria-expanded="false"><i class="ri-arrow-up-line" aria-hidden="true"></i></button>
+            <button id="btnStop" class="round stop hidden" title="Stop"><i class="ri-stop-circle-fill"></i></button>
+          </div>
+          <div id="busySendMenu" class="send-menu hidden" role="menu" aria-label="Send timing">
+            <button type="button" role="menuitem" data-send-mode="steering">
+              <span class="send-menu-name">Steering <small>Next available point</small></span><span class="send-menu-default">Default</span>
+            </button>
+            <button type="button" role="menuitem" data-send-mode="queue">
+              <span class="send-menu-name">Queue <small>After this turn finishes</small></span>
+            </button>
+          </div>
+        </div>
+        <div class="composer-hint">
+          <span id="capsHint"></span>
+          <div class="composer-context">
+            <div class="context-controls">
+              <button id="btnContext" class="hint-compact" type="button" aria-haspopup="dialog" aria-label="Context" disabled><i class="ri-stack-line" aria-hidden="true"></i><span>Context</span></button>
+              <button id="btnCompact" class="hint-compact" type="button" disabled>Compact</button>
+            </div>
+            <span id="tokenHint"></span>
+          </div>
+        </div>
+
+        <!-- scroll-to-latest: floats at the composer's top edge while the
+             thread sits scrolled up from its end (shown/hidden in js/render.js) -->
+        <button id="scrollDown" class="hidden" title="Scroll to latest message"><i class="ri-arrow-down-line"></i></button>
+
+        <!-- popovers anchor to .composer-inner (the position:relative box) -->
+        <div id="modelPop" class="pop hidden" role="menu">
+          <div class="pop-provbar">
+            <button id="popAllModels" class="prov-ico" title="All models — search every provider"><i class="ri-stack-line"></i></button>
+            <div id="popProvStrip" class="prov-strip"></div>
+            <span class="grow"></span>
+            <button id="popAddProv" class="prov-ico" title="Add a provider"><i class="ri-add-line"></i></button>
+            <button id="popSearchBtn" class="prov-ico" title="Search models" aria-controls="modelSearchWrap" aria-expanded="false"><i class="ri-search-line"></i></button>
+          </div>
+          <div id="modelSearchWrap" class="pop-search hidden">
+            <i class="ri-search-line" aria-hidden="true"></i>
+            <input id="modelSearch" aria-label="Search models" placeholder="Search models…" spellcheck="false">
+            <button id="popClearSearch" class="prov-ico hidden" type="button" title="Clear search" aria-label="Clear search"><span aria-hidden="true">×</span></button>
+          </div>
+          <div id="modelPopList" class="pop-list"></div>
+          <div id="popProvMenu" class="pop-more hidden"></div>
+          <button id="popManageModels" class="pop-foot"><i class="ri-stack-line"></i>Manage models</button>
+        </div>
+        <div id="reasonPop" class="pop pop-sm hidden" role="menu">
+          <div id="reasonPopList" class="pop-list"></div>
+        </div>
+        <div id="ctxPop" class="pop pop-sm hidden" role="menu">
+          <div id="ctxPopBody" class="ctx-pop"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- --------------------------- canvas document --------------------------- -->
+  <!-- Side by side with the chat when the window is wide enough; a full-screen
+       sheet (opened from the composer button) when it isn't. -->
+  <aside id="canvas" class="hidden">
+    <!-- Drag this edge (or the pill in it) to set the pane width; arrows nudge it, double-click resets it. -->
+    <div class="canvas-grip" id="canvasGrip" role="separator" aria-orientation="vertical" aria-label="Resize canvas pane" tabindex="0" title="Drag to resize · double-click to reset"></div>
+    <div class="canvas-head">
+      <span class="canvas-title">Canvas</span>
+      <span id="canvasMeta" class="canvas-meta"></span>
+      <select id="canvasVersions" class="engine-sel" aria-label="Canvas version" title="Preview a saved version"><option value="">Current canvas</option></select>
+      <select id="canvasType" class="engine-sel" title="How this document is interpreted — by the preview and by canvas__render alike: html/svg run as-is, markdown renders, mermaid draws the diagram, code/xml/plaintext show as text. Stored with the chat.">
+        <option value="html">HTML</option>
+        <option value="svg">SVG</option>
+        <option value="xml">XML</option>
+        <option value="markdown">Markdown</option>
+        <option value="mermaid">Mermaid</option>
+        <option value="code">Code</option>
+        <option value="plaintext">Plain text</option>
+      </select>
+      <span id="zoomCtl" class="zoom-ctl hidden" title="Preview zoom">
+        <button id="zoomOut" class="icon-btn" title="Zoom out"><i class="ri-subtract-line"></i></button>
+        <button id="zoomLabel" class="zoom-label" title="Reset zoom to 100%">100%</button>
+        <button id="zoomIn" class="icon-btn" title="Zoom in"><i class="ri-add-line"></i></button>
+        <button id="zoomFit" class="zoom-fit" title="Fit the whole document into the pane">Fit</button>
+      </span>
+      <button id="canvasFull" class="icon-btn" title="View the canvas in full screen"><i class="ri-fullscreen-line"></i></button>
+      <button id="canvasReset" class="icon-btn" title="Rebuild the canvas view, discard unsaved edits, and reset zoom to 100%"><i class="ri-refresh-line"></i></button>
+      <div class="canvas-actions">
+        <button id="canvasMode" class="ghost sm" title="Edit this document by hand">Edit</button>
+        <button id="canvasClose" class="icon-btn" title="Hide the canvas"><i class="ri-close-line"></i></button>
+      </div>
+    </div>
+    <div class="canvas-body">
+      <div id="canvasView" class="canvas-view"></div>
+      <textarea id="canvasCode" class="canvas-code hidden" spellcheck="false"></textarea>
+    </div>
+    <!-- The live document's console: hidden until it prints something. The same
+         output rides along with canvas__render, so the model can debug its own
+         canvas code. -->
+    <div id="canvasConsole" class="canvas-console hidden">
+      <button id="canvasConsoleBar" class="canvas-console-bar" title="Show / hide the document's console output">
+        <i class="ri-terminal-box-line"></i>
+        <span>Console</span>
+        <span id="canvasConsoleN" class="canvas-console-n"></span>
+        <i class="cc-caret ri-arrow-right-s-line"></i>
+      </button>
+      <div id="canvasConsoleOut" class="canvas-console-out hidden"></div>
+    </div>
+    <div id="canvasFoot" class="canvas-foot hidden">
+      <span class="canvas-hint">Enter keeps the indent, Tab indents, Ctrl+S applies. Preview (top right) renders your edit before you Apply. Saved to this chat’s canvas; consecutive edits are grouped into one turn.</span>
+      <span class="grow"></span>
+      <button id="canvasRevert" class="ghost sm">Revert</button>
+      <button id="canvasApply" class="primary sm">Apply</button>
+    </div>
+  </aside>
+
+  <div id="scrim" aria-hidden="true"></div>
+
+  <!-- ------------------------------ media viewer ------------------------------
+       Click a picture in the thread to see it full size: Esc / ✕ / backdrop
+       closes, the header buttons open the raw data URL in a tab or download it.
+       Stored tool media (sound, video, a document) uses the same frame, with a
+       player or a document pane in place of the picture. -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Media viewer">
+    <div class="lb-head">
+      <button type="button" id="lbPrev" class="icon-btn round" title="Previous (←)" hidden><i class="ri-arrow-left-s-line"></i></button>
+      <button type="button" id="lbNext" class="icon-btn round" title="Next (→)" hidden><i class="ri-arrow-right-s-line"></i></button>
+      <span id="lbPos" class="lb-pos" hidden></span>
+      <span id="lbName" class="lb-name"></span>
+      <span class="grow"></span>
+      <a id="lbOpen" class="icon-btn round" title="Open in a new tab" target="_blank" rel="noopener"><i class="ri-eye-line"></i></a>
+      <a id="lbDl" class="icon-btn round" title="Download"><i class="ri-import-line"></i></a>
+      <button id="lbClose" class="icon-btn round" title="Close (Esc)"><i class="ri-close-line"></i></button>
+    </div>
+    <img id="lbImg" class="lb-img" alt="">
+    <div id="lbMedia" class="lb-media" hidden></div>
+  </div>
+
+  <!-- ------------------------------ settings ------------------------------ -->
+  <!-- Category rail on the left, one scrollable field list on the right, sticky
+       Reset / Save footer — the shape of the llama.cpp WebUI settings sheet. -->
+  <div id="settings" class="modal hidden">
+    <div class="sheet sheet-wide">
+      <div class="sheet-head">
+        <i class="ri-settings-3-line sheet-ic"></i>
+        <div class="sheet-tt"><h2>Settings</h2><p>Shared across all chats.</p></div>
+        <span class="grow"></span>
+        <button id="closeSettings" class="icon-btn round" title="Close"><i class="ri-close-line"></i></button>
+      </div>
+
+      <div class="sheet-split">
+        <nav class="cat-rail" id="settingsTabs" role="tablist">
+          <button class="active" data-tab="general" role="tab"><i class="ri-settings-3-line"></i><span>General</span></button>
+          <button data-tab="agent" role="tab"><i class="ri-robot-2-line"></i><span>Agent</span></button>
+          <button data-tab="media" role="tab"><i class="ri-movie-2-line"></i><span>Media</span></button>
+          <button data-tab="providers" role="tab"><i class="ri-plug-line"></i><span>Providers</span></button>
+          <button data-tab="display" role="tab"><i class="ri-eye-line"></i><span>Display</span></button>
+          <button data-tab="agentic" role="tab"><i class="ri-robot-2-line"></i><span>Agentic</span></button>
+          <button data-tab="io" role="tab"><i class="ri-import-line"></i><span>Import/Export</span></button>
+          <button data-tab="sampling" role="tab"><i class="ri-equalizer-2-line"></i><span>Sampling &amp; Penalties</span></button>
+          <button data-tab="developer" role="tab"><i class="ri-code-s-slash-line"></i><span>Developer</span></button>
+        </nav>
+
+        <div class="sheet-body">
+
+          <section class="tab-panel" data-panel="general">
+            <div class="grid2">
+              <label class="field"><span>Theme</span>
+                <select id="themeSel">
+                  <option value="system">System — follow the OS</option>
+                  <option value="light">Light</option>
+                  <option value="dark">Dark</option>
+                </select>
+              </label>
+              <label class="field"><span>Conversation title</span>
+                <select id="titleModeSel">
+                  <option value="first">First non-empty line of your message</option>
+                  <option value="model">Let the model generate a title</option>
+                </select>
+              </label>
+              <label class="field"><span>Title prompt <em>{conversation} = first exchange · leave blank to use the built-in default</em></span>
+                <textarea id="titlePrompt" rows="3"></textarea>
+              </label>
+            </div>
+            <div class="grid2">
+              <label class="field"><span>Context window <em>(tokens, 0 = detected per model)</em></span><input id="contextWindow" type="number" min="0" step="512" placeholder="auto"></label>
+              <label class="field"><span>Compaction mode</span>
+                <select id="compactMode">
+                  <option value="background">Background summaries</option>
+                  <option value="submit">Submit answer (requires tool calling)</option>
+                  <option value="strip">Strip with rolling summary</option>
+                </select>
+              </label>
+              <label class="field"><span>Compact at <em>(% of the window)</em></span><input id="compactAt" type="number" min="20" max="95" step="5"></label>
+              <label class="field"><span>Compact keeps <em>(% of the window left raw: requests, answers, fresh tool output)</em></span><input id="compactKeep" type="number" min="5" max="60" step="1"></label>
+              <label class="field"><span>Fold keeps raw <em>(freshest tool rounds a fold leaves verbatim — 1 is just the newest tool result)</em></span><input id="compactRounds" type="number" min="1" max="12" step="1"></label>
+              <label class="field"><span>Strip summary token limit <em>(for generated summaries)</em></span><input id="stripSummaryTokens" type="number" min="128" max="16384" step="1"></label>
+            </div>
+            <p id="ctxDetected" class="muted ctx-note"></p>
+            <div class="grid2">
+              <label class="field"><span>Paste long text as attachment <em>(characters, 0 = never)</em></span><input id="pasteAsFile" type="number" min="0" step="250"></label>
+            </div>
+            <label class="check"><input type="checkbox" id="autoCompact"> Auto-compact <em>(at the threshold: older tool turns fold into a summary + answer; the two newest completed tool turns stay raw, and older user + assistant turns are omitted oldest-first only as needed)</em></label>
+            <label class="check"><input type="checkbox" id="enterToSend"> Send message on Enter <em>(off: Enter makes a new line, Ctrl+Enter sends)</em></label>
+            <label class="check"><input type="checkbox" id="continueButton"> Ask before granting a fresh tool budget <em>(mid-run, at the agentic limit: offer “Continue N more” / “Stop here”. Off: the turn stops there and you press Continue on the last message)</em></label>
+            <label class="check"><input type="checkbox" id="notifySound"> Play notification sounds <em>(when a reply finishes or a tool requests approval)</em></label>
+            <div class="row"><button id="reloadApp" class="ghost">Reload app</button><span class="note">Restarts the page — nothing is lost.</span></div>
+          </section>
+
+          <section class="tab-panel hidden" data-panel="media">
+            <h3>Media <em>how images, video and PDF attachments reach the model and the store</em></h3>
+            <div class="grid2">
+              <label class="field"><span>PDF rendering <em>(how PDF attachments are sent)</em></span>
+                <select id="pdfRenderSel">
+                  <option value="image">Image — rasterize pages (needs vision)</option>
+                  <option value="text">Text — extract the text content</option>
+                  <option value="file">File — send the raw PDF (OpenAI-style)</option>
+                </select>
+              </label>
+              <label class="field"><span>Images from tools <em>(how they are kept in this browser)</em></span>
+                <select id="imageStoreSel">
+                  <option value="dynamic">Dynamic — keep the newest as-is, shrink older ones when the store fills</option>
+                  <option value="fit">Resize — shrink to the target edge, for the model and for storage</option>
+                  <option value="original">Original — keep the bytes as they arrive, for the model and for storage</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid2">
+              <label class="field"><span>Image target edge <em>(px, longest side for the model)</em></span><input id="imageMaxEdge" type="number" min="256" max="4096" step="32"></label>
+              <label class="field"><span>Video frames per second <em>(frames sampled from every second of an attached video; 0 = no frames)</em></span><input id="videoFps" type="number" min="0" max="30" step="1"></label>
+            </div>
+            <div class="grid2">
+              <label class="field"><span>Ask before sampling videos longer than <em>(seconds, 0 = never ask)</em></span><input id="videoAskSeconds" type="number" min="0" max="7200" step="5"></label>
+            </div>
+            <p class="note">Images are stored in this browser, never uploaded, so the thread can show them again and the model can quote a link to them. A part is <b>not</b> stored when it is empty; when it is larger than 48 MB (2 MB for an unknown file type, which was only ever a download); when the browser refuses the write — with no IndexedDB (some private windows) the localStorage fallback shares ~5 MB with the chats and stops at 3 MB; or when a cap forces an eviction later (120 parts or 2 GB, newest 10 exempt — dynamic mode shrinks images instead of dropping them as long as it can). A part that was not stored is still described to the model as text, and the sidebar's <b>Media</b> button lists everything that is.</p>
+            <label class="check"><input type="checkbox" id="sendOriginalVideo"> Send original video to models with native video input</label>
+            <p class="note">AIUI sends sampled frames as images to Vision models when native video is unavailable or turned off. The original video stays playable in the thread. Frames are taken at <b>Video frames per second</b> up to the first 10 minutes; a video longer than the ask threshold confirms with you first, because every frame rides on every replayed turn (and each frame costs roughly as much as an image). Dense sampling fills the context fast — 4 fps turns a 2-minute clip into 480 frames.</p>
+          </section>
+
+          <section class="tab-panel hidden" data-panel="providers">
+            <h3>Providers <em>OpenAI-compatible endpoints, saved on this machine</em></h3>
+            <div id="provList" class="prov-list"></div>
+            <div class="row wrap prov-bar">
+              <button id="provNew" class="ghost">+ New provider</button>
+              <span class="grow"></span>
+            </div>
+            <p class="note">Choose a provider and model for each chat from the composer.</p>
+          </section>
+
+          <section class="tab-panel hidden" data-panel="display">
+            <div class="grid2">
+              <label class="field"><span>Canvas preview <em>(how the pane shows it)</em></span>
+                <select id="canvasEngineSel">
+                  <option value="live">Live — run in a sandbox (scripts execute)</option>
+                  <option value="image">Image — rasterize like canvas__render</option>
+                </select>
+              </label>
+            </div>
+            <label class="check"><input type="checkbox" id="canvasNet"> Allow canvas network access <em>(documents may fetch APIs and data from the internet — CORS still applies to them)</em></label>
+            <label class="check"><input type="checkbox" id="showStats"> Show message generation statistics <em>(tokens and time under each reply)</em></label>
+            <label class="check"><input type="checkbox" id="showTurnStats"> Show statistics for each agentic turn <em>(per round inside a reply)</em></label>
+            <label class="check"><input type="checkbox" id="showThinking"> Show thought in progress <em>(stream the reasoning trace while the model writes it)</em></label>
+            <label class="check"><input type="checkbox" id="expandTools"> Always show tool call content <em>(leave tool cards open instead of folded)</em></label>
+            <label class="check"><input type="checkbox" id="compactSteps"> Compact thinking &amp; tool calls <em>(flat one-line rows, no cards, small type)</em></label>
+            <label class="check"><input type="checkbox" id="userMarkdown"> Render user content as Markdown <em>(each message can flip it with its own Format button)</em></label>
+            <label class="check"><input type="checkbox" id="thinkingMarkdown"> Render thinking as Markdown</label>
+            <label class="check"><input type="checkbox" id="fullCode"> Use full height code blocks</label>
+            <label class="check"><input type="checkbox" id="noAutoScroll"> Disable automatic scroll</label>
+            <label class="check"><input type="checkbox" id="alwaysSidebar"> Always show sidebar on desktop</label>
+            <label class="check"><input type="checkbox" id="rawModelNames"> Show raw model names <em>(off: tidy the id and show quant/size badges)</em></label>
+            <label class="check"><input type="checkbox" id="modelCaps"> Show model capabilities in the selector</label>
+            <label class="check"><input type="checkbox" id="micButton"> Show microphone button in the composer</label>
+          </section>
+
+          <section class="tab-panel hidden" data-panel="agent">
+            <div class="row agent-actions">
+              <label class="field"><span>Agent profile</span><select id="agentProfile"></select></label>
+              <button id="addAgent" class="ghost" type="button"><i class="ri-add-line" aria-hidden="true"></i> New agent</button>
+              <button id="makeDefaultAgent" class="ghost" type="button">Make default</button>
+              <button id="deleteAgent" class="ghost danger" type="button">Delete agent</button>
+            </div>
+            <label class="field"><span>Name</span><input id="agentName" maxlength="80" autocomplete="off"></label>
+            <label class="field"><span>System prompt</span>
+              <textarea id="systemPrompt" rows="5" placeholder="You are a helpful assistant."></textarea>
+            </label>
+            <div class="row agent-actions">
+              <label class="field"><span>Tool rounds per reply</span><input id="agenticTurns" type="number" min="1" max="128" step="1"></label>
+              <label class="check"><input id="unlimitedTurns" type="checkbox"> Unlimited tool rounds</label>
+            </div>
+            <h3>Tools</h3>
+            <p class="note">Require approval pauses the reply before each call to that tool.</p>
+            <div id="agentToolGroups" class="tool-groups"></div>
+            <div class="row wrap">
+              <button id="openMcpFromTools" class="ghost">Manage MCP servers</button>
+              <span class="grow"></span>
+              <span id="toolsStatus" class="status"></span>
+            </div>
+          </section>
+
+          <section class="tab-panel hidden" data-panel="agentic">
+            <div class="grid2">
+              <label class="field"><span>MCP request timeout <em>(seconds)</em></span><input id="mcpTimeout" type="number" min="1" max="3600" step="10"></label>
+            </div>
+            <label class="check"><input type="checkbox" id="parallelTools"> Run the tool calls of one round in parallel <em>(off: call them one at a time, in the model's order)</em></label>
+          </section>
+
+          <section class="tab-panel hidden" data-panel="io">
+            <h3>Conversations</h3>
+            <div class="row wrap">
+              <button id="exportChats" class="ghost">Export</button>
+              <label class="ghost file-btn">Import<input type="file" id="importChats" accept="application/json,.json" hidden></label>
+              <button id="deleteChats" class="ghost danger">Delete all</button>
+              <span class="grow"></span>
+              <span id="ioChatsStatus" class="status"></span>
+            </div>
+            <p class="note">Export writes a JSON file of every chat on this machine; import merges the chats it finds. The download button in the header exports the current chat alone, with its media bytes packed in, and import restores them. Delete all removes every chat — its canvas document and all stored media go with it.</p>
+            <h3>Settings</h3>
+            <div class="row wrap">
+              <button id="exportSettings" class="ghost">Export JSON</button>
+              <label class="ghost file-btn">Import JSON<input type="file" id="importSettings" accept="application/json,.json" hidden></label>
+              <span class="grow"></span>
+              <span id="ioSettingsStatus" class="status"></span>
+            </div>
+          </section>
+
+          <section class="tab-panel hidden" data-panel="sampling">
+            <label class="field"><span>Sampling mode</span>
+              <select id="samplingMode" aria-describedby="samplingHint">
+                <option value="provider">Provider defaults</option>
+                <option value="custom">Custom</option>
+              </select>
+            </label>
+            <p class="note" id="samplingHint"></p>
+            <fieldset id="samplingFields" class="sampling-fields" aria-label="Custom sampling parameters">
+              <div class="grid2">
+                <label class="field"><span>Temperature</span><input id="temperature" type="number" min="0" max="2" step="0.1"></label>
+                <label class="field"><span>Max tokens <em>(0 = provider default)</em></span><input id="maxTokens" type="number" min="0" step="128"></label>
+                <label class="field"><span>Dynamic temperature range</span><input id="dynatemp_range" type="number" min="0" max="2" step="0.05"></label>
+                <label class="field"><span>Dynamic temperature exponent</span><input id="dynatemp_exponent" type="number" min="0" step="0.1"></label>
+                <label class="field"><span>Top K <em>(0 = disabled)</em></span><input id="top_k" type="number" min="0" step="1"></label>
+                <label class="field"><span>Top P <em>(1 = disabled)</em></span><input id="top_p" type="number" min="0" max="1" step="0.01"></label>
+                <label class="field"><span>Min P <em>(0 = disabled)</em></span><input id="min_p" type="number" min="0" max="1" step="0.01"></label>
+                <label class="field"><span>Typical P <em>(1 = disabled)</em></span><input id="typical_p" type="number" min="0" max="1" step="0.01"></label>
+                <label class="field"><span>XTC probability <em>(0 = disabled)</em></span><input id="xtc_probability" type="number" min="0" max="1" step="0.01"></label>
+                <label class="field"><span>XTC threshold</span><input id="xtc_threshold" type="number" min="0" max="1" step="0.01"></label>
+                <label class="field"><span>Repeat last N <em>(-1 = context size)</em></span><input id="penalty_last_n" type="number" min="-1" step="1"></label>
+                <label class="field"><span>Repeat penalty</span><input id="penalty_repeat" type="number" min="0" step="0.05"></label>
+                <label class="field"><span>Presence penalty</span><input id="presence_penalty" type="number" step="0.05"></label>
+                <label class="field"><span>Frequency penalty</span><input id="frequency_penalty" type="number" step="0.05"></label>
+                <label class="field"><span>DRY multiplier <em>(0 = disabled)</em></span><input id="dry_multiplier" type="number" min="0" step="0.1"></label>
+                <label class="field"><span>DRY base</span><input id="dry_base" type="number" min="0" step="0.05"></label>
+                <label class="field"><span>DRY allowed length</span><input id="dry_allowed_length" type="number" min="1" step="1"></label>
+                <label class="field"><span>DRY penalty last N <em>(-1 = repeat last N)</em></span><input id="dry_penalty_last_n" type="number" min="-1" step="1"></label>
+              </div>
+              <label class="field"><span>Samplers <em>(order applied, llama.cpp names — e.g. top_k, typ_p, top_p, min_p, temperature, dry, xtc, top_n_sigma, penalties — or single-char codes)</em></span>
+                <input id="samplers" spellcheck="false" placeholder="top_k;typ_p;top_p;min_p;temperature">
+              </label>
+              <label class="check"><input type="checkbox" id="autoSamplers"> Provider default chain <em>(send no sampler list; the server decides its own default order)</em></label>
+              <label class="check"><input type="checkbox" id="backend_sampling"> Run samplers on the compute backend <em>(llama.cpp experimental option)</em></label>
+            </fieldset>
+          </section>
+
+          <section class="tab-panel hidden" data-panel="developer">
+            <label class="check"><input type="checkbox" id="noReasoning"> Disable reasoning content parsing <em>(ignore reasoning_content / reasoning deltas entirely)</em></label>
+            <label class="check"><input type="checkbox" id="dropReasoning"> Exclude reasoning from context <em>(do not replay earlier thinking to the model)</em></label>
+            <label class="field"><span>Custom JSON <em>(applies in Custom sampling mode)</em></span>
+              <textarea id="customJson" rows="4" spellcheck="false" placeholder='{"n_probs": 2}'></textarea>
+            </label>
+            <label class="field"><span>Custom CSS <em>(applied to this page)</em></span>
+              <textarea id="customCss" rows="5" spellcheck="false" placeholder=":root { --radius: 4px; }"></textarea>
+              <div class="row"><button id="loadCss" class="ghost sm">Load CSS file…</button><span class="note">Reads a .css file into the box above and applies it right away.</span></div>
+            </label>
+          </section>
+
+        </div>
+      </div>
+
+      <div class="sheet-foot">
+        <span class="note">Edits save automatically.</span>
+        <span class="grow"></span>
+        <span id="genHint" class="status"></span>
+        <button id="resetSettings" class="ghost">Reset to default</button>
+        <button id="saveAllSettings" class="primary">Save settings</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- the provider editor: add or change one provider, one popup -->
+  <div id="provEdit" class="modal hidden">
+    <div class="sheet sheet-wide">
+      <div class="sheet-head">
+        <i class="ri-server-line sheet-ic"></i>
+        <div class="sheet-tt"><h2 id="provEditTitle">New provider</h2><p>Any OpenAI-compatible endpoint. The key stays on this machine.</p></div>
+        <span class="grow"></span>
+        <button class="icon-btn round" data-close="provEdit" title="Close"><i class="ri-close-line"></i></button>
+      </div>
+      <div class="sheet-body">
+        <div class="grid2">
+          <label class="field"><span>Name</span>
+            <input id="provName" placeholder="My OpenAI key" spellcheck="false">
+          </label>
+          <label class="field"><span>Preset</span>
+            <select id="presetSel"></select>
+          </label>
+        </div>
+        <label class="field"><span>Base URL</span>
+          <input id="baseUrl" spellcheck="false" placeholder="https://api.openai.com/v1">
+        </label>
+        <label class="field"><span>API key</span>
+          <input id="provAccess" name="prov-access" type="text" spellcheck="false" autocomplete="off" placeholder="sk-...">
+        </label>
+        <div class="row wrap">
+          <label class="check"><input type="checkbox" id="useProxy"> Route through local proxy <em>(avoids CORS, keeps key off the network from the page)</em></label>
+        </div>
+        <div class="row">
+          <button id="saveProvider" class="primary">Save provider</button>
+          <button id="deleteProvider" class="ghost hidden">Delete</button>
+          <span id="provHint" class="status"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ------------------------------- models ------------------------------- -->
+  <div id="models" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modelsTitle" tabindex="-1">
+    <div class="sheet sheet-wide">
+      <div class="sheet-head">
+        <i class="ri-stack-line sheet-ic"></i>
+        <div class="sheet-tt"><h2 id="modelsTitle">Manage models</h2><p>Choose Use to switch the model for this chat.</p></div>
+        <span class="grow"></span>
+        <button class="icon-btn round" data-close="models" title="Close" aria-label="Close Manage models"><span aria-hidden="true">×</span></button>
+      </div>
+      <div class="mdl-bar">
+        <div class="ss-box"><i class="ri-search-line" aria-hidden="true"></i><input id="mdlFilter" type="search" aria-label="Search models" placeholder="Search models…" spellcheck="false"><button type="button" id="mdlClearSearch" class="hidden" title="Clear search" aria-label="Clear search"><span aria-hidden="true">×</span></button></div>
+        <select id="mdlProv" class="mdl-prov" aria-label="Browse provider" title="Browse provider"></select>
+        <div class="mdl-filters" id="mdlFilters">
+          <button class="flt" data-cap="tools" title="Tool calling" aria-label="Filter by tool calling" aria-pressed="false"><i class="ri-tools-line"></i></button>
+          <button class="flt" data-cap="vision" title="Vision" aria-label="Filter by vision" aria-pressed="false"><i class="ri-image-line"></i></button>
+          <button class="flt" data-cap="audio" title="Audio" aria-label="Filter by audio" aria-pressed="false"><i class="ri-mic-line"></i></button>
+          <button class="flt" data-cap="video" title="Native video input" aria-label="Filter by native video input" aria-pressed="false"><i class="ri-video-line"></i></button>
+          <button class="flt" data-cap="think" title="Sends thinking back" aria-label="Filter by thinking replay" aria-pressed="false"><i class="ri-lightbulb-line"></i></button>
+        </div>
+        <select id="mdlCtx" class="mdl-prov" title="Context window" aria-label="Minimum context window">
+          <option value="">Any context</option>
+          <option value="128000">128k or more</option>
+          <option value="32000">32k or more</option>
+          <option value="8000">8k or more</option>
+        </select>
+      </div>
+      <div class="mdl-head"><span>Model</span><span>Context</span><span>Max images</span><span></span></div>
+      <div id="mdlList" class="mdl-list"></div>
+      <div class="sheet-foot">
+        <span class="note" id="mdlNote" role="status"></span>
+        <span class="grow"></span>
+        <button id="mdlFetch" class="ghost">Fetch models</button>
+        <button class="ghost" data-close="models">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- -------------------------------- MCP -------------------------------- -->
+  <div id="mcp" class="modal hidden">
+    <div class="sheet">
+      <div class="sheet-head">
+        <i class="ri-plug-line sheet-ic"></i>
+        <div class="sheet-tt"><h2>MCP</h2><p>Model Context Protocol tools, exposed to the model.</p></div>
+        <span class="grow"></span>
+        <button class="icon-btn round" data-close="mcp" title="Close"><i class="ri-close-line"></i></button>
+      </div>
+      <div class="sheet-body">
+        <div id="mcpList" class="mcp-list"></div>
+        <div class="row wrap prov-bar">
+          <button id="mcpNew" class="ghost">+ New server</button>
+          <span class="grow"></span>
+        </div>
+        <p class="note">Tools are advertised to the model as native function calls. When the model calls one, the result is fed back automatically and the answer continues.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- the MCP editor: add or change one server, one popup -->
+  <div id="mcpEdit" class="modal hidden">
+    <div class="sheet">
+      <div class="sheet-head">
+        <i class="ri-plug-line sheet-ic"></i>
+        <div class="sheet-tt"><h2 id="mcpAddTitle">New server</h2><p>stdio launches a command; streamable HTTP talks to a remote URL.</p></div>
+        <span class="grow"></span>
+        <button class="icon-btn round" data-close="mcpEdit" title="Close"><i class="ri-close-line"></i></button>
+      </div>
+      <div class="sheet-body">
+        <div class="mcp-form" id="mcpAdd">
+          <div class="grid2">
+            <label class="field"><span>Name</span><input id="mcpName" placeholder="my-tools"></label>
+            <label class="field"><span>Transport</span>
+              <select id="mcpKind"><option value="stdio">stdio (launch a command)</option><option value="http">streamable HTTP (remote URL)</option></select>
+            </label>
+            <label class="field mcp-stdio"><span>Command</span><input id="mcpCmd" placeholder="npx"></label>
+            <label class="field mcp-stdio"><span>Arguments <em>(space separated)</em></span><input id="mcpArgs" placeholder="-y @modelcontextprotocol/server-everything"></label>
+            <label class="field mcp-http hidden"><span>Server URL</span><input id="mcpUrl" placeholder="https://host/mcp"></label>
+            <label class="field mcp-http hidden"><span>Access key <em>(optional, sent as Bearer)</em></span><input id="mcpAccess" name="mcp-access" type="text" spellcheck="false" autocomplete="off"></label>
+            <label class="field mcp-http mcp-headers hidden"><span>Headers <em>(Name: value, one per line)</em></span><textarea id="mcpHeaders" rows="2" placeholder="X-API-Key: my-secret"></textarea></label>
+            <label class="field"><span>Tool timeout <em>(seconds, 0 = the Agentic setting)</em></span><input id="mcpTimeoutPer" type="number" min="0" max="3600" step="10" placeholder="300"></label>
+            <label class="field mcp-env"><span>Environment <em>(KEY=VALUE, one per line)</em></span><textarea id="mcpEnv" rows="2"></textarea></label>
+          </div>
+          <div class="row">
+            <button id="mcpAddBtn" class="primary">Add &amp; connect</button>
+            <button id="mcpCancelBtn" class="ghost">cancel</button>
+            <span id="mcpStatus" class="status"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- -------------------------------- Alarms -------------------------------- -->
+  <div id="alarms" class="modal hidden">
+    <div class="sheet sheet-wide">
+      <div class="sheet-head">
+        <i class="ri-alarm-warning-line sheet-ic"></i>
+        <div class="sheet-tt"><h2>Alarms</h2><p>A tool runs on a schedule; when its output matches a condition, the model is asked to act on it.</p></div>
+        <span class="grow"></span>
+        <button class="icon-btn round" data-close="alarms" title="Close"><i class="ri-close-line"></i></button>
+      </div>
+      <div class="sheet-body">
+        <div class="alarm-bar">
+          <span class="grow">Run scheduled alarm checks.</span>
+          <label class="switch" title="Off: alarms keep their schedule but nothing is checked or sent.">
+            <input type="checkbox" id="alarmAuto"><i></i>
+          </label>
+        </div>
+        <div id="alarmList" class="alarm-list"></div>
+        <div class="row wrap prov-bar">
+          <button id="alarmNew" class="ghost">+ New monitor</button>
+          <button id="reminderNew" class="ghost">+ Time reminder</button>
+          <span class="grow"></span>
+        </div>
+        <p class="note">Alarms live in this browser (localStorage), next to the chats they talk to — each browser has its own set. They tick while a tab is open; the browser that claims a slot first runs the check. When one fires, the tool call and its output land in the target chat as a tool result, and the model is asked to act. The model can manage alarms too, through the built-in <b>alarm</b> tool server.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- ------------------------------ media gallery ------------------------------
+       Everything stored in this browser, newest first: what tools returned and
+       what was attached. A tile opens in the viewer, its ✕ drops the part for
+       good (the chat that showed it will say it is gone), and the footer spells
+       out the caps — the same numbers Settings quotes. -->
+  <div id="mediaGallery" class="modal hidden">
+    <div class="sheet sheet-wide">
+      <div class="sheet-head">
+        <i class="ri-image-2-line sheet-ic"></i>
+        <div class="sheet-tt"><h2>Media</h2><p>What this browser is holding — tool images, sound, documents and attachments.</p></div>
+        <span class="grow"></span>
+        <button class="icon-btn round" data-close="mediaGallery" title="Close"><i class="ri-close-line"></i></button>
+      </div>
+      <div class="sheet-body">
+        <div class="gal-bar">
+          <span id="galStats" class="status"></span>
+          <span class="grow"></span>
+          <button id="galRefresh" class="icon-btn round" title="Refresh the list"><i class="ri-refresh-line"></i></button>
+        </div>
+        <div id="galGrid" class="gal-grid"></div>
+        <p id="galEmpty" class="note hidden">Nothing stored yet — images, sound and documents from tool results or attachments show up here.</p>
+        <p id="galLimits" class="note"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- the alarm editor: add or change one alarm, one popup -->
+  <div id="alarmEdit" class="modal hidden">
+    <div class="sheet sheet-wide">
+      <div class="sheet-head">
+        <i class="ri-alarm-warning-line sheet-ic"></i>
+        <div class="sheet-tt"><h2 id="alarmEditTitle">New alarm</h2><p>An action on a schedule; when its output meets the condition, the delivery asks the model to act.</p></div>
+        <span class="grow"></span>
+        <button class="icon-btn round" data-close="alarmEdit" title="Close"><i class="ri-close-line"></i></button>
+      </div>
+      <div class="sheet-body">
+        <div class="alarm-form" id="alarmAdd">
+          <div class="grid2" id="alarmReminderFields" hidden>
+            <label class="field wide"><span>Reminder message</span><textarea id="reminderMessage" rows="3" placeholder="What should I remind you about?"></textarea></label>
+            <label class="field"><span>Remind after</span><input id="reminderStart" placeholder="10m, 2h, 1d"></label>
+            <label class="field"><span>Or at a date and time</span><input id="reminderAt" type="datetime-local"></label>
+            <label class="field"><span>Repeat every <em>(optional)</em></span><input id="reminderEvery" placeholder="empty for once"></label>
+            <label class="field"><span>Stop after deliveries <em>(0 = unlimited)</em></span><input id="reminderRepeat" type="number" min="0" step="1" value="0"></label>
+            <label class="field"><span>Deliver in</span><select id="reminderTarget"></select></label>
+          </div>
+          <div id="alarmMonitorFields">
+          <div class="grid2">
+            <label class="field"><span>Name</span><input id="alarmName" placeholder="disk-space"></label>
+          </div>
+
+          <!-- Action: what runs each round. The tool's own payload lives here;
+               the message the model is asked lives in Delivery. -->
+          <h3 class="alarm-sec">Action</h3>
+          <div class="grid2">
+            <label class="field"><span>MCP server</span><select id="alarmServer"></select></label>
+            <label class="field"><span>Tool</span><select id="alarmTool" disabled><option value="">Choose an MCP server</option></select></label>
+            <div class="field wide"><span>Tool arguments</span><div class="grid2" id="alarmArgsFields"></div></div>
+            <details class="field wide"><summary>Advanced JSON arguments</summary><label><span class="sr-only">JSON arguments override</span><textarea id="alarmArgs" rows="3" spellcheck="false" placeholder='{ "path": "/var/log" }'></textarea></label><small>When filled, these arguments replace the fields above.</small></details>
+          </div>
+
+          <!-- Schedule: when the action runs. -->
+          <h3 class="alarm-sec">Schedule</h3>
+          <div class="grid2">
+            <label class="field"><span>Start after <em>(empty = now)</em></span><input id="alarmStart" placeholder="2h 30m, 45s, 10m, 1d…" spellcheck="false"><small>the first check happens once this delay has passed; the interval starts counting from there</small></label>
+            <label class="field"><span>Check every</span><input id="alarmEvery" placeholder="45s, 10m, 2h 30m, 1d…" spellcheck="false" list="alarmEveryList"><datalist id="alarmEveryList"><option value="30s"></option><option value="1m"></option><option value="5m"></option><option value="15m"></option><option value="1h"></option><option value="6h"></option><option value="1d"></option></datalist></label>
+            <label class="field"><span>Stop after <em>(fires)</em></span><input id="alarmRepeat" type="number" min="0" step="1" value="0" title="0 = keep firing until it is paused or deleted"><small>0 = runs until paused or deleted; 5 = switches itself off after 5 fires</small></label>
+          </div>
+
+          <!-- Condition: what the tool's output must look like for a fire. -->
+          <h3 class="alarm-sec">Condition <em>(what the output must satisfy)</em></h3>
+          <div class="grid2">
+            <label class="field"><span>Type</span><select id="alarmCond"></select><small id="alarmValueHint"></small></label>
+            <label class="field"><span>Value</span><input id="alarmValue" placeholder="error"></label>
+          </div>
+
+          <!-- Delivery: where a fire lands and what the model is asked. -->
+          <h3 class="alarm-sec">Delivery</h3>
+          <div class="grid2">
+            <label class="field"><span>Ask in</span><select id="alarmTarget"></select></label>
+            <label class="field wide"><span>Message <em>(sent right after the tool call and its output — {name} {server} {tool} {condition} {value} {time} {output})</em></span><textarea id="alarmMessage" rows="3" spellcheck="false" placeholder="leave empty for the default: “Alarm {name} fired: … Look at the tool output above and act on it.”"></textarea></label>
+          </div>
+          <label class="check"><input type="checkbox" id="alarmAskAi"> Ask AI to act on a match</label>
+          </div>
+
+          <label class="check"><input type="checkbox" id="alarmEnabled" checked> Enabled</label>
+          <p id="alarmNextRun" class="note" aria-live="polite"></p>
+          <div class="row">
+            <button id="alarmSave" class="primary">Create alarm</button>
+            <button id="alarmCancel" class="ghost">cancel</button>
+            <span id="alarmStatus" class="status"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <input type="file" id="filePick" multiple hidden>
+  <input type="file" id="stylePick" accept="text/css,.css" hidden>
+  <div id="notices"></div>
+  <div id="toasts"></div>
+</div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

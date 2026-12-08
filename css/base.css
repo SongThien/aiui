@@ -1,0 +1,149 @@
+/* Reset, typography, and the shared form/atom vocabulary used across the
+   settings sheet, models sheet, MCP sheet and canvas panel. */
+
+* { box-sizing: border-box; }
+
+html, body { height: 100%; margin: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.55 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button, input, select, textarea { font: inherit; color: inherit; }
+
+button { cursor: pointer; background: none; border: 0; padding: 0; }
+
+a { color: inherit; }
+
+code, pre, kbd { font-family: var(--mono); }
+
+kbd {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 11px;
+  color: var(--muted-fg);
+  background: var(--bg);
+  white-space: nowrap;
+}
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+
+.hidden { display: none !important; }
+.grow { flex: 1; min-width: 0; }
+.muted { color: var(--muted-fg); }
+.note { font-size: 12.5px; color: var(--muted-fg); margin: 4px 0 0; }
+.status { font-size: 12.5px; color: var(--muted-fg); min-height: 18px; margin: 0; }
+.status.ok { color: var(--ok); }
+.status.err { color: var(--danger); }
+.warn { color: var(--warn); }
+
+/* ---- buttons ---- */
+
+.primary {
+  background: var(--primary);
+  color: var(--primary-fg);
+  border-radius: var(--radius);
+  padding: 9px 16px;
+  font-weight: 600;
+  transition: background .15s;
+}
+.primary:hover { background: var(--primary-hover); }
+.primary:disabled { opacity: .45; cursor: default; }
+
+.primary.sm, .ghost.sm { padding: 6px 12px; font-size: 13px; }
+
+.ghost {
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 8px 14px;
+  transition: background .15s, border-color .15s;
+}
+.ghost:hover { background: var(--secondary); border-color: var(--line-strong); }
+.ghost:disabled { opacity: .45; cursor: default; }
+
+.ghost.danger { color: var(--danger); border-color: oklch(70.4% .191 22.216 / .35); }
+.ghost.danger:hover { background: oklch(70.4% .191 22.216 / .12); }
+
+.icon-btn {
+  width: 34px; height: 34px;
+  display: grid; place-items: center;
+  border-radius: var(--radius);
+  color: var(--muted-fg);
+  transition: background .15s, color .15s;
+}
+.icon-btn:hover { background: var(--secondary); color: var(--fg); }
+.icon-btn i { font-size: 18px; }
+
+/* ---- form fields ---- */
+
+.field { display: block; margin: 0 0 14px; }
+.field > span { display: block; font-size: 12.5px; color: var(--muted-fg); margin-bottom: 5px; }
+
+.field input, .field select, .field textarea,
+.inp {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 8px 11px;
+  font-size: 14px;
+  transition: border-color .15s, box-shadow .15s;
+}
+.field input:focus, .field select:focus, .field textarea:focus,
+.inp:focus {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px oklch(55.6% 0 0 / .18);
+  outline: none;
+}
+.field textarea { resize: vertical; min-height: 74px; font-family: var(--mono); font-size: 12.5px; }
+.field input[type='checkbox'] { width: auto; }
+
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.row { display: flex; align-items: center; gap: 8px; }
+.row.wrap { flex-wrap: wrap; }
+
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 13.5px;
+  margin: 0 0 12px;
+  cursor: pointer;
+}
+.check input { margin: 3px 0 0; accent-color: var(--primary); }
+.check span { min-width: 0; }
+.check em { display: block; font-style: normal; font-size: 12px; color: var(--muted-fg); }
+
+/* number inputs read a little tighter, like the llama.cpp sliders' fields */
+input[type='number'] { -moz-appearance: textfield; }
+
+#app[inert] { visibility: hidden; }
+#loginForm[hidden], #logout[hidden] { display: none; }
+#loginForm {
+  position: fixed;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  width: min(360px, calc(100% - 32px));
+  padding: 24px;
+  display: grid;
+  gap: 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--bg);
+}
+#loginForm h1 { margin: 0; font-size: 1.5rem; }
+#loginForm label { display: grid; gap: 5px; }
+#loginForm input, #loginForm button { padding: 9px 12px; }
+#loginStatus { margin: 0; }
+#loginStatus:empty { display: none; }

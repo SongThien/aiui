@@ -1,0 +1,230 @@
+/* The composer panel at the bottom of the chat: attachment chips, the input,
+   the control bar (add / mic / canvas · reasoning pill · model pill · send),
+   and the two popovers the pills open. */
+
+#composer { flex: 0 0 auto; padding: 0 20px 14px; }
+.composer-inner { max-width: var(--thread-w); margin: 0 auto; position: relative; }
+
+/* attachment chips (rendered by js/attachments.js into #attachments) */
+#attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+#attachments:empty { display: none; }
+#attachments .att { display: inline-flex; align-items: center; gap: 7px; background: var(--secondary); border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 6px 4px 9px; font-size: 12.5px; color: var(--muted-fg); max-width: 240px; }
+#attachments .att img { width: 26px; height: 26px; object-fit: cover; border-radius: 5px; }
+#attachments .att i[class^='ri-'] { font-size: 15px; color: var(--muted-fg); }
+#attachments .att .x { border: 0; background: none; color: var(--fg-faint); font-size: 13px; padding: 0 2px; }
+#attachments .att .x:hover { color: var(--danger); }
+
+.composer-panel {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-xl);
+  padding: 10px 12px 8px; box-shadow: var(--shadow-lg); position: relative;
+}
+.composer-input textarea {
+  width: 100%; box-sizing: border-box; resize: none; border: 0; background: transparent; color: var(--fg);
+  font: inherit; font-size: 15px; line-height: 1.5; max-height: 40vh; padding: 4px 2px 6px;
+}
+.composer-input textarea:focus { outline: none; }
+.composer-input textarea::placeholder { color: var(--fg-faint); }
+
+.composer-bar { display: flex; align-items: center; gap: 4px; margin-top: 4px; flex-wrap: wrap; }
+
+/* icon buttons on the left of the bar (add / mic / canvas) and the reasoning pill */
+.bar-btn {
+  display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px;
+  border-radius: var(--radius); color: var(--muted-fg); font-size: 13.5px;
+}
+.bar-btn > i[class^='ri-'] { font-size: 18px; flex: 0 0 auto; }
+.bar-btn:hover { background: var(--secondary); color: var(--fg); }
+.bar-btn.rec { color: var(--danger); background: oklch(70.4% .191 22.216 / .12); }
+
+.agent-picker {
+  display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 150px;
+  color: var(--muted-fg); padding-left: 8px; border: 1px solid var(--line); border-radius: var(--radius);
+}
+.agent-picker select {
+  min-width: 0; width: 100%; height: 32px; padding: 0 4px 0 0;
+  border: 0; background: transparent; color: inherit; font: inherit; font-size: 13px; text-overflow: ellipsis;
+}
+.agent-picker option { background: var(--card); color: var(--fg); }
+.agent-picker:has(select:focus-visible) { outline: 2px solid var(--fg); outline-offset: 1px; }
+
+/* model pill */
+.model-pill {
+  display: inline-flex; align-items: center; gap: 5px; height: 34px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: var(--radius);
+  color: var(--muted-fg); font-size: 13px; max-width: 260px;
+}
+.model-pill:hover { background: var(--secondary); color: var(--fg); }
+.model-pill #modelLabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-pill .ctx-badge {
+  flex: 0 0 auto; font-family: var(--mono); font-size: 10.5px; line-height: 1;
+  color: var(--muted-fg); background: var(--input); border-radius: 6px; padding: 3px 5px;
+}
+.model-pill:hover .ctx-badge { color: var(--fg); }
+.model-pill > i[class^='ri-'] { font-size: 16px; color: var(--fg-faint); }
+
+/* send / stop */
+#btnSend, #btnBusySend, #btnStop { width: 36px; height: 36px; border-radius: var(--radius); display: grid; place-items: center; font-size: 19px; flex: 0 0 auto; }
+.composer-panel .send { background: var(--primary); color: var(--primary-fg); }
+.composer-panel .send:hover { background: oklch(92.2% 0 0 / .85); }
+#btnSend:disabled { opacity: .35; }
+#btnStop.stop { background: var(--danger); color: #fff; }
+
+.send-menu {
+  position: absolute; z-index: 40; right: 12px; bottom: 54px; width: min(270px, calc(100vw - 44px));
+  padding: 5px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+}
+.send-menu button {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%;
+  padding: 9px 10px; border: 0; border-radius: var(--radius); background: transparent;
+  color: var(--fg); text-align: left; cursor: pointer;
+}
+.send-menu button:hover, .send-menu button:focus-visible { background: var(--secondary); outline: none; }
+.send-menu-name { display: flex; flex-direction: column; gap: 2px; font-size: 13px; font-weight: 600; }
+.send-menu-name small { color: var(--fg-faint); font-size: 11px; font-weight: 400; }
+.send-menu-default { flex: none; color: var(--muted-fg); font-size: 10px; }
+.follow-ups { list-style: none; margin: 0 0 6px; padding: 0; max-height: 7rem; overflow: auto; }
+.follow-ups li { display: flex; align-items: center; gap: 8px; padding: 0 6px 0 10px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); font-size: 13px; }
+.follow-ups li + li { margin-top: 4px; }
+.follow-up-mode { color: var(--muted-fg); flex: none; }
+.follow-up-preview { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.follow-ups .icon-btn { flex: none; }
+
+.composer-hint { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 11.5px; color: var(--fg-faint); padding: 8px 4px 0; min-width: 0; }
+#capsHint { display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; white-space: nowrap; }
+.capability { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.capability i { font-size: 13px; }
+.composer-context { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+
+/* scroll-to-latest: a round chip that floats at the composer's top edge,
+   centred on the thread width, whenever the thread is scrolled up from its end */
+#scrollDown {
+  position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%);
+  z-index: 30; display: grid; place-items: center;
+  width: 34px; height: 34px; border-radius: 50%;
+  background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow-md);
+  color: var(--muted-fg); font-size: 18px;
+}
+#scrollDown:hover { color: var(--fg); border-color: var(--line-strong); background: var(--secondary); }
+#tokenHint { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); white-space: nowrap; }
+#tokenHint.over { color: var(--danger); }
+/* the meter's usage wheel: a ring whose filled arc is the share of the window */
+.ctx-wheel { flex: 0 0 auto; }
+.ctx-wheel circle { fill: none; stroke-width: 2.5; }
+.ctx-wheel .wheel-track { stroke: var(--line); }
+.ctx-wheel .wheel-ring { stroke: currentColor; stroke-linecap: round; }
+.context-controls {
+  display: inline-flex; align-items: center; flex: 0 0 auto;
+  padding: 2px; border: 1px solid var(--line); border-radius: 8px;
+}
+.hint-compact {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-height: 25px; padding: 3px 7px; border-radius: 5px; font-size: 11.5px; color: var(--muted-fg);
+}
+.hint-compact i { font-size: 13px; }
+.hint-compact:not(:disabled):hover { background: var(--secondary); color: var(--fg); }
+.hint-compact:disabled { opacity: .45; cursor: default; }
+#btnCompact { min-width: 27px; margin-inline-start: 3px; position: relative; }
+#btnCompact::before {
+  content: ''; position: absolute; inset-block: 4px; inset-inline-start: -2px; width: 1px; background: var(--line);
+}
+
+/* ------------------------- model / reasoning popovers ------------------------- */
+.pop {
+  position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 40;
+  width: min(380px, calc(100vw - 40px));
+  background: var(--popover); border: 1px solid var(--line); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg); padding: 8px;
+}
+.pop-sm { width: min(260px, calc(100vw - 40px)); }
+.pop-search { display: flex; align-items: center; gap: 8px; background: var(--input); border: 1px solid var(--line); border-radius: var(--radius); padding: 7px 10px; margin-bottom: 6px; }
+.pop-search i { font-size: 15px; color: var(--muted-fg); }
+.pop-search input { flex: 1; min-width: 0; background: none; border: 0; outline: none; font-size: 13.5px; color: var(--fg); }
+.pop-search #popClearSearch { font-size: 20px; line-height: 1; }
+.pop-list { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.pop-foot { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; border-top: 1px solid var(--line); margin-top: 6px; padding: 9px; color: var(--muted-fg); font-size: 13px; border-radius: 0 0 var(--radius) var(--radius); }
+.pop-foot:hover { background: var(--secondary); color: var(--fg); }
+.pop-foot i { font-size: 16px; }
+
+/* provider strip at the top of the model popover: a stack icon (all models),
+   one pill per provider — only the active one shows its name —, "…" for the
+   overflow, "+" to add a provider, and the search toggle on the right */
+.pop-provbar { display: flex; align-items: center; gap: 4px; padding: 2px 2px 8px; }
+.prov-ico {
+  display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: 0 0 auto;
+  border-radius: var(--radius); color: var(--muted-fg); font-size: 15px;
+}
+.prov-ico:hover { background: var(--secondary); color: var(--fg); }
+.prov-strip { display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; height: 28px; }
+.prov-pill {
+  display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px 0 5px;
+  border: 1px solid transparent; border-radius: 999px; color: var(--muted-fg); max-width: 150px;
+}
+.prov-pill:not(.active) { padding: 0 5px; }
+.prov-pill:hover { background: var(--secondary); color: var(--fg); }
+.prov-pill.active { border-color: var(--line-strong); background: var(--secondary); color: var(--fg); }
+.pv-ico {
+  display: inline-grid; place-items: center; width: 20px; height: 20px; flex: 0 0 auto;
+  border-radius: 6px; background: var(--input); color: var(--fg);
+  font-size: 10.5px; font-weight: 700;
+}
+.prov-pill .pv-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prov-pill:not(.active) .pv-name { display: none; }
+.pop-more {
+  position: absolute; z-index: 1; top: 44px; left: 8px; min-width: 190px; max-height: 220px; overflow-y: auto;
+  background: var(--popover); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow-md); padding: 4px; display: flex; flex-direction: column;
+}
+.prov-menu-item {
+  display: flex; align-items: center; gap: 8px; text-align: left; font-size: 13px;
+  padding: 6px 8px; border-radius: var(--radius); color: var(--muted-fg);
+}
+.prov-menu-item:hover { background: var(--secondary); color: var(--fg); }
+
+/* "Pinned" group label above the pinned rows */
+.pop-sec { font-size: 12px; color: var(--fg-faint); padding: 6px 10px 4px; }
+
+/* the meter's breakdown popover (js/render.js paints it from a fresh peek) */
+.ctx-pop { display: flex; flex-direction: column; gap: 7px; font-size: 12.5px; }
+.ctx-pop .ctx-row { display: flex; justify-content: space-between; gap: 14px; }
+.ctx-pop .ctx-row span:first-child { color: var(--fg-faint); flex: 0 0 auto; }
+.ctx-pop .ctx-row span:last-child { color: var(--muted-fg); font-family: var(--mono); font-size: 12px; text-align: right; }
+.ctx-pop .ghost { align-self: flex-start; margin-top: 2px; }
+
+/* rows inside the popovers (rendered by js/settings.js). Model rows are
+   single-line (`one-line`): name + quant + cap chips on the left, effort and
+   context window, pin and a chevron on the right. The reasoning popover keeps
+   the stacked name-over-hint shape. */
+.pop-item { display: flex; flex-direction: column; gap: 2px; text-align: left; padding: 8px 10px; border-radius: var(--radius); border: 1px solid transparent; }
+.pop-item.one-line { flex-direction: row; align-items: center; padding: 7px 8px 7px 10px; }
+.pop-item:hover { background: var(--secondary); }
+.pop-item.active { border-color: var(--line-strong); background: var(--secondary); }
+.pop-item:disabled { opacity: .5; background: transparent; }
+.pop-item .pi-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pop-item.one-line .pi-top { width: 100%; }
+.pop-item .pi-top .name {
+  font-weight: 600; font-size: 13.5px; flex: 0 1 auto; min-width: 0;
+  /* long names wrap to two lines instead of losing their tail in the ellipsis —
+     the clamp keeps the row compact and still cuts the pathological few */
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; text-overflow: ellipsis; word-break: break-word;
+}
+.pop-item .pi-top .kind { flex: 0 0 auto; }
+.pop-item .pi-top .grow { flex: 1 1 auto; min-width: 8px; }
+.pop-item .pi-top .cap-chip {
+  pointer-events: none; width: 18px; height: 18px; border-radius: 5px; font-size: 11.5px;
+  border: 0; background: none; color: var(--fg-faint);
+}
+.pop-item .pi-top .cap-chip.on { color: var(--muted-fg); }
+.pop-item .pi-meta { flex: 0 0 auto; font-size: 12px; color: var(--muted-fg); white-space: nowrap; }
+.pop-item .pi-go { flex: 0 0 auto; font-size: 16px; color: var(--fg-faint); }
+.pi-pin {
+  display: inline-grid; place-items: center; width: 22px; height: 22px; flex: 0 0 auto;
+  border-radius: 5px; font-size: 13px; color: var(--fg-faint); opacity: 0; cursor: pointer;
+}
+.pop-item:hover .pi-pin, .pop-item .pi-pin.pinned { opacity: 1; }
+.pop-item .pi-pin:hover { background: var(--input); color: var(--fg); }
+.pop-item .pi-pin.pinned { color: var(--fg); }
+@media (hover: none) { .pop-item .pi-pin { opacity: 1; } }
+.pop-item .sub { font-size: 11.5px; color: var(--fg-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop-item .sub .ok { color: var(--ok); } .pop-item .sub .err { color: var(--danger); }
