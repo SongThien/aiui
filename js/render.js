@@ -850,6 +850,12 @@ function renderMessage(m, mode, whole = null) {
   body.appendChild(head);
 
   if (m.files?.length) body.appendChild(renderFiles(m.files));
+  if (m.runError) {
+    const error = document.createElement('div');
+    error.className = 'note';
+    error.textContent = m.runError;
+    body.appendChild(error);
+  }
 
   if (m.role === 'toolmsg') {
     body.appendChild(toolItem({ name: m.name, args: '{}', result: m.content, isError: m.isError }, true));

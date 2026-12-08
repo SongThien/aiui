@@ -48,6 +48,7 @@ async function storedPrompt(workspace, providers, source, countTarget) {
   const chat = saved.value;
   const provider = providerForChat(providers, chat);
   const base = providerUrl(provider);
+  if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password) throw fail(400, 'Invalid provider URL');
   const target = new URL(base.href);
   target.pathname = target.pathname.replace(/\/+$/, '') + '/chat/completions';
   if (countTarget) {

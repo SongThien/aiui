@@ -34,14 +34,16 @@ export function canvasToolDefs() {
     },
     {
       name: 'render',
-      description: 'Render the canvas document (whatever type it is — HTML, SVG, markdown, mermaid, code, XML, plain text) to a PNG so you can see it. Whatever the document logs (console.log/info/warn/error, runtime script errors, unhandled rejections) comes back as text alongside the image. Default: rerun the document fresh at the user\'s canvas-pane size, rebuilding their pane; force_restart:false stills the live pane as it now runs. The source is left as it stands: `vars` and `script` go into the render, never into the document.',
+      description: 'Capture the canvas document as a PNG, or pass durationMs to record a playable silent video clip. HTML, SVG, markdown, mermaid, code, XML and plain text are supported. Console output comes back as text. Default: run the document fresh at the canvas-pane size; force_restart:false captures the running pane when available. vars and script apply only to the capture.',
       inputSchema: {
         type: 'object',
         properties: {
           width: { type: 'number', description: 'Viewport width in px. Default: the width of the user\'s canvas pane (1024 if that pane is closed)' },
           height: { type: 'number', description: 'Viewport height in px. Default: the height of the user\'s canvas pane (768 if that pane is closed)' },
-          force_restart: { type: 'boolean', description: 'true (default): run the document from the start and rebuild the user\'s canvas pane. false: capture the user\'s live pane exactly as it now stands (falls back to a fresh run if that pane isn\'t showing this document)' },
+          force_restart: { type: 'boolean', description: 'true (default): run the document from the start. A PNG also rebuilds the pane. false: capture the running pane when it is showing this canvas, or fall back to a fresh run.' },
           settleMs: { type: 'number', description: 'Milliseconds to let the page run before capturing (default 1200, clamped to 0-60000). Raise it for animations or games that take longer to reach the state you want to check — CSS animations and transitions are frozen at the frame the wait lands on.' },
+          durationMs: { type: 'number', description: 'Record a silent video for this many milliseconds after the settle delay. Accepts positive durations, clamped to 250–60000. Omit to take a PNG.' },
+          fps: { type: 'number', description: 'Target frames per second when recording a video. Defaults to 10, clamped to 4–20.' },
           type: { type: 'string', description: 'Override how the document is interpreted (default: its stored canvas type). "auto" treats an <svg> root as SVG, anything else as HTML; explicit "svg"/"html" fix wrong auto-detection. Rarely needed — the render repairs and retries malformed SVG itself.' },
           vars: { type: 'object', description: 'Values for this render only: the document reads them as `window.canvasVars` (also `canvasArgs`, and each key as a bare global), JSON keys to any value. The stored document is never touched — render the same HTML template with different data, the way a React/Vue/Svelte example is driven. The pane previews the page that ran; nothing is written.' },
           script: { type: 'string', description: 'JavaScript for this render only. Runs before the document scripts by default. Set scriptTiming to after_load to interact with the page, e.g. document.getElementById("btop").click(). Max 64 KB.' },
@@ -217,6 +219,10 @@ export async function canvasToolsCall(name, args, ctx = {}) {
     }
     case 'render': {
       if (!cur.trim()) return err('Canvas is empty — create something first, then render.');
+      if (args.durationMs != null && (!Number.isFinite(args.durationMs) || args.durationMs <= 0)) {
+        return err('durationMs must be a positive number of milliseconds.');
+      }
+      const durationMs = args.durationMs == null ? 0 : clampNum(args.durationMs, 250, 60000, 0);
       /* Per-render injection: data as `window.canvasVars`, plus a script that runs
          before the document's own. The stored document is not touched, so there is
          no copy of the injected page to show the user: the render runs in the
@@ -247,6 +253,7 @@ export async function canvasToolsCall(name, args, ctx = {}) {
         width: args.width == null ? null : clampDim(args.width, 1024),
         height: args.height == null ? null : clampDim(args.height, 768),
         settleMs: clampSettle(args.settleMs),
+        ...(durationMs ? { durationMs, fps: clampNum(args.fps, 4, 20, 10) } : {}),
         force_restart: args.force_restart !== false && !inject,
         inject,
       };
@@ -260,6 +267,9 @@ export async function canvasToolsCall(name, args, ctx = {}) {
       const inj = inject
         ? ` Injected for this render only${keys.length ? `: window.canvasVars = {${keys.join(', ')}}` : ''}${inject.script ? `${keys.length ? ' and' : ':'} a ${inject.script.length}-char script that ran ${inject.scriptTiming === 'after_load' ? 'after window load' : 'before the document’s own'}` : ''}.`
         : '';
+      if (durationMs) {
+        return { content: 'Recorded the canvas for ' + durationMs + ' ms at a target of ' + render.fps + ' fps.' + inj, render };
+      }
       // The PNG itself is mcp.js's job: this browser has the render engine, and the
       // image part has to go through the media store like any other tool's picture.
       return { content: `Rendered the canvas ${size}, ${how} — attached as an image part for visual review.${inj} Console output from the run, if the document printed anything, is appended after this text.`, render };

@@ -271,7 +271,7 @@ text. The model gets eight tools:
 | `canvas__create` | replace the whole document (whatever matches the canvas type: HTML fragment, `<svg>`, markdown, mermaid source, code…) |
 | `canvas__edit` | surgical in-place edit: literal text replacement (`find`/`replace`/`all`), optionally narrowed to a `from`/`to` line range so identical text elsewhere is left alone |
 | `canvas__clear` | empty the document (and reset its type to html) |
-| `canvas__render` | run the document, rasterize the settled result to a PNG, and review it as an image (`width`/`height`/`settleMs`/`type`, plus a per-render `vars`/`script` injection) |
+| `canvas__render` | capture a PNG or record a playable video clip (`durationMs`/`fps`), with optional `width`/`height`/`settleMs`/`type` and per-render `vars`/`script` |
 | `canvas__list_versions` | list pinned versions and their IDs without changing the canvas |
 | `canvas__pin_version` | commit the document as it stands: a labelled copy in the chat's canvas record (no `label` lists what is pinned) |
 | `canvas__restore_version` | check a pin out — the document becomes that copy again (no `id` lists the pins, `id:"newest"` takes the latest) |
@@ -282,6 +282,15 @@ replacement is inserted literally (a `$&` in it does not mean "the match"). A
 replacement itself is still text, and everything outside the range is untouched.
 `read` with no arguments returns the document exactly as stored, so a round-trip
 is byte-for-byte.
+
+Pass `durationMs` to record a silent video clip. For example,
+`{"durationMs": 5000, "settleMs": 500, "fps": 10}` waits half a second and
+then records for five seconds. The clip is attached to the tool card as MP4
+or WebM, depending on browser support. A fresh recording runs in a preview
+frame. Use `force_restart: false` to record from the open live pane when it
+shows the same canvas. Recording needs an open browser. The duration is
+clamped to 250–60000 ms and the target frame rate to 4–20 fps. The clip’s
+longest edge is capped at 1280 px, with its aspect ratio preserved.
 
 `render` rasterizes **in the browser** (the page is the render engine): the
 document first runs once in a throwaway sandboxed iframe, so **scripts execute** —

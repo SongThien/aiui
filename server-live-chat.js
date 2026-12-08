@@ -5,19 +5,31 @@ const { StringDecoder } = require('node:string_decoder');
 function liveChat(workspace, onChange) {
   const active = new Map();
 
-  function start(chatId, head, id, { noReasoning, submit, defaultReasoningEffort }) {
+  function start(chatId, head, id, { noReasoning, submit, defaultReasoningEffort, managed }) {
     const saved = workspace.record('chats', chatId);
     const assistant = saved.value?.messages.at(-1);
     if (saved.head !== head || assistant?.role !== 'assistant') return;
     const run = {
-      chatId, id, assistant, noReasoning, submit, defaultReasoningEffort,
+      chatId, id, assistant, noReasoning, submit, defaultReasoningEffort, managed,
       started: Date.now(), decoder: new StringDecoder('utf8'), pending: '',
       text: '', think: '', calls: new Map(), version: 0,
     };
+    if (active.get(chatId)?.managed) return;
     if (active.has(chatId)) forget(active.get(chatId));
     active.set(chatId, run);
     onChange();
     return run;
+  }
+
+  function touch(run) {
+    run.version++;
+    if (active.get(run.chatId) === run) onChange();
+  }
+
+  function reset(run) {
+    Object.assign(run, { started: Date.now(), decoder: new StringDecoder('utf8'), pending: '',
+      text: '', think: '', calls: new Map(), liveCalls: null, complete: false, usage: null, field: undefined });
+    touch(run);
   }
 
   function data(run, bytes) {
@@ -37,7 +49,8 @@ function liveChat(workspace, onChange) {
 
   function append(run, chunk) {
     const delta = chunk?.choices?.[0]?.delta || chunk?.choices?.[0]?.message;
-    if (chunk?.usage) run.usage = chunk.usage;
+    if (run.readUsage) run.usage = run.readUsage(run.usage, chunk);
+    else if (chunk?.usage) run.usage = chunk.usage;
     if (!delta) return;
     run.version++;
     if (typeof delta.content === 'string') run.text += delta.content;
@@ -68,10 +81,10 @@ function liveChat(workspace, onChange) {
   }
 
   function snapshot(run) {
-    const calls = [...run.calls.values()].filter(({ name }) => name && name !== 'submit_answer' && name !== 'system_request');
+    const calls = run.liveCalls || [...run.calls.values()].filter(({ name }) => name && name !== 'submit_answer' && name !== 'system_request');
     return {
       chatId: run.chatId, id: run.id, msgId: run.assistant.id, version: run.version,
-      roundCount: run.assistant.rounds?.length || 0,
+      roundCount: run.assistant.rounds?.length || 0, managed: run.managed,
       cur: { text: run.submit ? '' : run.text, think: run.think, field: run.field, defaultReasoningEffort: run.defaultReasoningEffort, calls },
     };
   }
@@ -132,7 +145,7 @@ function liveChat(workspace, onChange) {
     run.timer.unref();
   }
 
-  return { active, start, data, finishJson, snapshot, forget, settle, save };
+  return { active, start, data, finishJson, snapshot, forget, settle, save, reset, touch };
 }
 
 module.exports = { liveChat };

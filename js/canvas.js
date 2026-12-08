@@ -2,7 +2,8 @@
 import { busy, chat, load, saveChats, settings } from './state.js';
 import { canvasDocGet, canvasDocPut, canvasPin, canvasRevertTo, canvasRevisionGet, canvasSnap, canvasVerIndex, canvasVerRestore } from './canvas-store.js';
 import { headers, run } from './chat.js';
-import { consoleCaptureBootstrap, foreignSvg, liveCaptureBootstrap, rasterFromSvg, rasterizeCanvas, snapshotBootstrap } from './mcp.js';
+import { consoleCaptureBootstrap, foreignSvg, liveCaptureBootstrap, rasterFromSvg, rasterizeCanvas, rasterSurface, snapshotBootstrap } from './mcp.js';
+import { recordCanvasVideo } from './canvas-video.js';
 import { $, dismiss, esc, md, notify, toast, uid } from './util.js';
 import { resolveMediaRefs } from './media.js';
 import { renderChatList, renderThread } from './render.js';
@@ -837,6 +838,11 @@ async function captureCanvasRender(render, sid, signal) {
   // and an injected script has no meaning outside the page it runs in, so an
   // injection is always a real run of that page, never a still of the pane.
   const injects = !!(render.inject && (render.inject.vars || render.inject.script));
+  if (Number.isFinite(render.durationMs) && render.durationMs > 0) {
+    const durationMs = Math.max(250, Math.min(60000, render.durationMs));
+    const fps = Number.isFinite(render.fps) ? Math.max(4, Math.min(20, render.fps)) : 10;
+    return captureCanvasVideo({ ...render, content, width, height, settleMs, durationMs, fps }, sid, injects, signal);
+  }
   if (render.force_restart === false && !injects) {
     try {
       const snap = await liveSnapshot(signal);   // the pane's running frame answers (liveCaptureBootstrap)
@@ -871,6 +877,76 @@ async function captureCanvasRender(render, sid, signal) {
   return { ...shot, width, height };
 }
 
+// Runs inside the isolated recording frame, before the document's own scripts.
+function videoReadyBootstrap() {
+  const reply = (error) => parent.postMessage({ aiuiVideoReady: true, error }, '*');
+  if (window.__aiuiAfterLoad) {
+    window.__aiuiAfterLoad.then(() => reply(), (error) => reply(String(error?.message || error)));
+  } else {
+    const timer = setTimeout(() => reply(), 3000);
+    addEventListener('load', () => { clearTimeout(timer); reply(); }, { once: true });
+  }
+}
+
+function loadVideoFrame(frame, page, afterLoad, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const finish = (error) => {
+      clearTimeout(timer);
+      removeEventListener('message', ready);
+      signal?.removeEventListener('abort', abort);
+      if (error) reject(error);
+      else resolve();
+    };
+    const ready = (ev) => {
+      if (ev.source === frame.contentWindow && ev.data?.aiuiVideoReady) {
+        finish(ev.data.error && new Error('The after_load script failed: ' + ev.data.error));
+      }
+    };
+    const abort = () => finish(signal.reason);
+    const timer = setTimeout(() => finish(new Error('The canvas video frame did not finish loading.')), afterLoad ? 14000 : 4000);
+    addEventListener('message', ready);
+    signal?.addEventListener('abort', abort, { once: true });
+    document.body.appendChild(frame);
+    frame.getBoundingClientRect();
+    frame.srcdoc = page;
+  });
+}
+
+async function captureCanvasVideo(render, sid, injects, signal) {
+  const { content, type, width, height, settleMs } = render;
+  const live = render.force_restart === false && !injects && sid === canvasSession()
+    && type === canvas.type && content === canvas.content
+    && !versionPreview && !canvas.editing && $('canvasView').querySelector('.canvas-frame');
+  const frame = live || document.createElement('iframe');
+  try {
+    if (!live) {
+      frame.setAttribute('sandbox', 'allow-scripts');
+      frame.setAttribute('aria-hidden', 'true');
+      frame.tabIndex = -1;
+      frame.style.cssText = 'position:fixed;left:0;top:0;width:' + width + 'px;height:' + height + 'px;border:0;opacity:.001;pointer-events:none';
+      const boot = '<script>(' + videoReadyBootstrap.toString() + ')();<\/script>';
+      const page = await resolveMediaRefs(await canvasRenderDocument(render, boot));
+      await loadVideoFrame(frame, page, render.inject?.scriptTiming === 'after_load', signal);
+    }
+    if (settleMs) {
+      await new Promise((resolve, reject) => {
+        signal?.throwIfAborted();
+        const finish = () => { signal?.removeEventListener('abort', abort); resolve(); };
+        const timer = setTimeout(finish, settleMs);
+        const abort = () => { clearTimeout(timer); reject(signal.reason); };
+        signal?.addEventListener('abort', abort, { once: true });
+      });
+    }
+    return await recordCanvasVideo(async (captureSignal) => {
+      const snap = await liveSnapshot(captureSignal, frame, true);
+      return rasterSurface({ svg: foreignSvg(snap.html, width, height), bitmaps: snap.bitmaps, logs: snap.logs, width, height });
+    }, { ...render, signal });
+  } finally {
+    if (!live) frame.remove();
+  }
+}
+
 function paneBox() {
   // The pre-transform layout size: what the document is laying itself out for, which
   // is what decides the picture. Zooming only magnifies it, so zoom is ignored.
@@ -884,10 +960,9 @@ function paneBox() {
 
 // Ask the live preview frame for a still of itself (see liveCaptureBootstrap).
 let snapSeq = 0;
-function liveSnapshot(signal) {
+function liveSnapshot(signal, frame = $('canvasView').querySelector('.canvas-frame'), sampleMotion = false) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
-    const frame = $('canvasView').querySelector('.canvas-frame');
     if (!frame || !frame.contentWindow) return reject(new Error('the pane has no live frame to capture'));
     const id = ++snapSeq;
     const off = () => { clearTimeout(timer); window.removeEventListener('message', onMessage); signal?.removeEventListener('abort', onAbort); };
@@ -896,12 +971,12 @@ function liveSnapshot(signal) {
       if (ev.source !== frame.contentWindow || ev.data?.__aiuiSnap !== 1 || ev.data.id !== id) return;
       off();
       if (ev.data.error) reject(new Error(ev.data.error));
-      else resolve({ html: ev.data.html, bitmaps: ev.data.bitmaps || [] });
+      else resolve({ html: ev.data.html, bitmaps: ev.data.bitmaps || [], logs: ev.data.logs });
     }
     const timer = setTimeout(() => { off(); reject(new Error('the live canvas did not answer the capture')); }, 6000);
     window.addEventListener('message', onMessage);
     signal?.addEventListener('abort', onAbort, { once: true });
-    frame.contentWindow.postMessage({ __aiuiSnap: 1, id }, '*');
+    frame.contentWindow.postMessage({ __aiuiSnap: 1, id, sampleMotion }, '*');
   });
 }
 

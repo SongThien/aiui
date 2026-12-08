@@ -308,6 +308,7 @@ try {
     await page.waitForFunction((text) => document.getElementById('thread').textContent.includes(text), message);
     await eventually(async () => (await (await api('chats/test')).json()).value.messages
       .some((entry, index, messages) => entry.content === message && messages[index + 1]?.content === 'Server reply'));
+    await page.locator('#btnSend').waitFor();
   }
   assert.equal(deltas.length, 2);
   for (const { data, authorization } of deltas) {
@@ -365,11 +366,12 @@ try {
   await page.locator('#input').fill('Browser submits');
   await page.locator('#input').press('Enter');
   await page.locator('#thread').getByText('Saved submission', { exact: true }).waitFor();
-  assert.equal(deltas.at(-1).data.source.delta.recovery.draft, 'Internal draft');
+  assert.equal(deltas.at(-1).data.source.delta.recovery, undefined);
   const [firstSubmit, retrySubmit] = upstream.slice(beforeSubmit).filter(({ stream }) => stream);
   assert.ok(firstSubmit.tools.some((tool) => tool.function.name === 'demo__check'));
   assert.deepEqual(retrySubmit.tools, firstSubmit.tools);
   assert.deepEqual(retrySubmit.messages.slice(0, -2), firstSubmit.messages);
+  assert.equal(retrySubmit.messages.at(-2).content, 'Internal draft');
   assert.equal(await page.locator('#thread').getByText(/Internal draft|system_request|submit_answer/).count(), 0);
   await page.locator('#btnSend').waitFor();
 

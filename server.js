@@ -20,6 +20,7 @@ const { promptTools } = require('./server-prompt-tools');
 const { compactEarlier, updateContextSummary } = require('./server-chat-history');
 const { createAlarms } = require('./server-alarms');
 const { liveChat } = require('./server-live-chat');
+const { createServerTurns } = require('./server-turn');
 const { attachLiveSocket } = require('./server-live-socket');
 
 const ROOT = __dirname;
@@ -143,6 +144,8 @@ async function handleResume(req, res, url) {
     return sendJson(res, 200, { detached: !!live });
   }
   if (req.method === 'POST' && url.pathname.endsWith('/stop')) {
+    const managed = [...liveChats.active.values()].find((item) => item.managed && item.id === id);
+    managed?.controller.abort();
     if (RUN_ID_OK.test(id)) stoppedRuns.set(id, Date.now());
     if (run) {
       if (run.live && url.searchParams.get('save') === '1') {
@@ -155,7 +158,7 @@ async function handleResume(req, res, url) {
       run.up?.destroy();
       runs.delete(id);
     }
-    return sendJson(res, 200, { stopped: !!run });
+    return sendJson(res, 200, { stopped: !!run || !!managed });
   }
   if (req.method === 'DELETE') {
     if (run) {
@@ -823,6 +826,30 @@ function providerMessages(messages) {
   });
 }
 
+const serverTurns = createServerTurns({
+  workspace, liveChats, providerMessages,
+  getPrompt: (source, countTarget) => storedPrompt(workspace, providerStore, source, countTarget),
+  getTools: (names, configured, all) => promptTools(names, servers, discoveredTools, configured, { omitUnavailable: true, all }),
+  async invoke(spec, call, run, signal) {
+    let args;
+    try { args = JSON.parse(call.args); }
+    catch { return { content: 'Invalid JSON arguments: ' + call.args, isError: true }; }
+    if (spec.serverId === 'canvas') {
+      return canvasApi.tool(run.chatId, { name: call.name, args, meta: {
+        assistantId: run.assistant.id, callId: call.id, turn: run.round,
+      } }, signal);
+    }
+    const cfg = servers.get(spec.serverId);
+    if (!cfg || cfg.enabled === false) return { content: 'Tool ' + call.name + ' is unavailable.', isError: true };
+    const result = await invokeTool(cfg, spec.mcpName, media.expandArgs(args), signal);
+    signal.throwIfAborted();
+    const stored = await media.toolResult(result, run.chatId, spec.mcpName);
+    const { flattenMcpResult, serverToolMedia } = await import('./js/mcp-result.mjs');
+    const { images, media: refs, lines } = serverToolMedia(stored);
+    return { content: flattenMcpResult(stored, lines), isError: !!stored?.isError, images, media: refs, render: stored?.render };
+  },
+});
+
 async function handleWorkspace(req, res, url) {
   const [, group, id, action] = url.pathname.split('/').filter(Boolean);
   const method = req.method;
@@ -870,11 +897,16 @@ async function handleWorkspace(req, res, url) {
     if (id && action === 'compact-earlier' && method === 'POST') return send(await compactEarlier(workspace, id, await readJson(req)));
     if (id && !action && method === 'PATCH') {
       const body = await readJson(req);
+      const managed = liveChats.active.get(id);
+      if (managed?.managed && !body.delta?.deleted && body.delta?.keep != null) {
+        throw fail(409, 'The server is still writing this reply');
+      }
       const result = workspace.chatDelta(id, body);
       if (body.delta.deleted) {
         const live = liveChats.active.get(id);
         if (live) {
           liveChats.forget(live);
+          live.controller?.abort();
           runs.get(live.id)?.up?.destroy();
         }
         media.dropChat(id);
@@ -883,14 +915,21 @@ async function handleWorkspace(req, res, url) {
     }
   }
   if (group === 'live-chats') {
+    if (id === 'status' && !action && method === 'GET') {
+      const watch = url.searchParams.get('watch');
+      return send({ watch: validId(watch) ? watch : '', runs: [...liveChats.active.values()].map((run) =>
+        run.chatId === watch ? liveChats.snapshot(run) : { chatId: run.chatId, id: run.id, managed: run.managed }) });
+    }
     if (!id && method === 'GET') {
       res.setHeader('Upgrade', 'websocket');
       throw fail(426, 'WebSocket upgrade required');
     }
+    if (id && action === 'status' && method === 'GET') return send(serverTurns.status(id, url.searchParams.get('run')));
+    if (id && action === 'action' && method === 'POST') return send(serverTurns.action(id, await readJson(req, 1024 * 1024)));
     if (id && action === 'finish' && method === 'POST') {
       const { runId } = await readJson(req);
       const run = liveChats.active.get(id);
-      if (run?.id === runId) liveChats.forget(run);
+      if (run?.id === runId && !run.managed) liveChats.forget(run);
       return send({ ok: true });
     }
   }
@@ -920,8 +959,15 @@ async function handleWorkspace(req, res, url) {
     }
   }
   if (group === 'generate' && method === 'POST') {
-    const { request, source, countTarget, toolNames, estimate } = await readJson(req);
+    const { request, source, countTarget, toolNames, estimate, turn } = await readJson(req);
     if (!source || !request || typeof request !== 'object' || Array.isArray(request)) throw fail(400, 'Invalid saved prompt request');
+    if (turn) {
+      const id = req.headers['x-aiui-run'];
+      if (typeof id !== 'string' || !RUN_ID_OK.test(id) || source.delta?.kind !== 'chat' || countTarget || request.stream !== true
+        || (toolNames != null && (!Array.isArray(toolNames) || toolNames.some((name) => !validId(name))))) throw fail(400, 'Invalid server turn');
+      if (stoppedRuns.has(id)) return send({ id, stopped: true });
+      return send(await serverTurns.start(id, { ...turn, source, request, toolNames, stopped: () => stoppedRuns.has(id) }));
+    }
     const prompt = await storedPrompt(workspace, providerStore, source, countTarget);
     if (prompt.target.username || prompt.target.password) throw fail(400, 'Provider URL must not contain credentials');
     const proxyPath = '/proxy/' + (prompt.target.protocol === 'http:' ? 'http/' : '') + prompt.target.host + prompt.target.pathname;

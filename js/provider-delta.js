@@ -8,7 +8,7 @@ function targetUrl(endpoint) {
   return new URL(endpoint, location.origin).href;
 }
 
-export async function providerFetch(endpoint, body, { headers, signal, provider } = {}) {
+export async function providerFetch(endpoint, body, { headers, signal, provider, turn } = {}) {
   if (!serverMode()) {
     const messages = limitProviderImages(body.messages, modelImageLimit(provider));
     return fetch(endpoint, { method: 'POST', headers, signal, body: JSON.stringify({ ...body, messages }) });
@@ -30,7 +30,7 @@ export async function providerFetch(endpoint, body, { headers, signal, provider 
   const post = async (refresh) => fetch('/api/generate', {
     method: 'POST', headers: providerHeaders, signal,
     body: JSON.stringify({ source: await savedSource(refresh), request: { stream, stream_options: streamOptions },
-      toolNames, countTarget }),
+      toolNames, countTarget, turn }),
   });
   const response = await post();
   if (response.status !== 409 || response.headers.get('x-aiui-prompt-stale') !== '1') return response;

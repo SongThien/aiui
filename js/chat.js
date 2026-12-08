@@ -2,9 +2,9 @@ import { TITLE_DEFAULT_PROMPT, titleMessages } from './prompt-data.mjs';
 import { agentPrefs, toolRoundLimit } from './agents.mjs';
 import { useStoredPrompt } from './prompt-source.js';
 //* Sending: request building, streaming, the tool loop. */
-import { capsOf, chat, chats, getPending, isRemoteRunning, remoteServerRunId, prov, reasoningOf, releaseRequestPrefs, requestPrefs, running, saveChats, setBusy, setPending, settings, snapshotRequestPrefs, startChat } from './state.js';
+import { capsOf, chat, chats, getPending, isRemoteRunning, remoteServerRunId, prov, reasoningOf, releaseRequestPrefs, requestPrefs, running, saveChats, serverManagedRun, finishServerTurn, setBusy, setPending, settings, snapshotRequestPrefs, startChat } from './state.js';
 import { samplingOptions } from './sampling.js';
-import { activeTools, callTool, waitForMcp } from './mcp.js';
+import { activeTools, attachCanvasShot, callTool, waitForMcp } from './mcp.js';
 import { renderAttachments, sampleDeferredVideoFrames } from './attachments.js';
 import { openSettings } from './settings.js';
 import { $, chime, dismiss, notify, toast, uid } from './util.js';
@@ -54,8 +54,9 @@ function waitForTool(promise, signal) {
    showing "running in another tab" (and refusing to send there) until the run
    times out. Say goodbye on the way out instead. */
 addEventListener('pagehide', (event) => {
+  if (event.persisted) return;
   for (const [chatId, live] of runs) {
-    if (event.persisted) continue;
+    if (live.hosted) continue;
     post('turn-abort', { chatId });
     if (serverMode() && live.runId) {
       fetch(`/api/resume/${live.runId}/detach`, { method: 'POST', keepalive: true }).catch(() => {});
@@ -259,7 +260,10 @@ async function send(mode = 'steering') {
     pending.splice(firstQueued < 0 ? pending.length : firstQueued, 0, { user, steering });
     followUps.set(c, pending);
     renderFollowUps(c);
-    if (steering && steeringReady(c)) live.pause?.abort();
+    if (steering && steeringReady(c)) {
+      live.pause?.abort();
+      if (live.hosted && live.runId) void hostedAction(c.id, live.runId, { steer: true }).catch(() => {});
+    }
     if (!live) await deliverWaiting(c);
     return;
   }
@@ -340,6 +344,111 @@ async function runInjected(c) {
   return true;
 }
 
+const hostedPath = (chatId) => 'live-chats/' + encodeURIComponent(chatId);
+const hostedStatus = (chatId, id, signal) => api(hostedPath(chatId) + '/status?run=' + encodeURIComponent(id), 'GET', undefined, { signal });
+const hostedAction = (chatId, id, decision) => api(hostedPath(chatId) + '/action', 'POST', { id, ...decision });
+const hostedInteractions = new Map();
+let serverSupportsTurns;
+
+async function supportsHostedTurns(signal) {
+  if (!serverMode()) return false;
+  if (serverSupportsTurns != null) return serverSupportsTurns;
+  const response = await fetch('/api/live-chats/status', { cache: 'no-store', signal });
+  if (response.ok || response.status === 404) {
+    await response.body?.cancel();
+    serverSupportsTurns = response.ok;
+    return serverSupportsTurns;
+  }
+  throw new Error('Could not check server turn support (HTTP ' + response.status + ')');
+}
+
+function serviceHostedInteraction(c, id, waiting) {
+  const previous = hostedInteractions.get(c.id);
+  if (previous?.key === waiting?.key && previous?.node.isConnected) return;
+  if (previous?.browser && !waiting) return; // the claim hides it from other clients
+  previous?.controller.abort();
+  if (!waiting || document.hidden || chat() !== c) return;
+  const node = $('thread').querySelector('.msg.assistant[data-mid="' + CSS.escape(waiting.assistantId) + '"]');
+  if (!node) return;
+  const controller = new AbortController();
+  const interaction = { controller, id, key: waiting.key, node, browser: waiting.kind === 'browser-tool' };
+  hostedInteractions.set(c.id, interaction);
+  const { signal } = controller;
+  void (async () => {
+    let decision;
+    let conversationGranted;
+    if (waiting.kind === 'approval') {
+      const { call, agentId } = waiting;
+      const granted = hasToolApproval(c.id, agentId, call.name);
+      const answer = granted ? { approved: true } : await toolApprovalPrompt({ node }, call, signal);
+      if (signal.aborted) return;
+      if (answer.conversation) conversationGranted = { agentId, name: call.name };
+      decision = { approved: answer.approved, conversation: !!conversationGranted };
+    } else if (waiting.kind === 'round-limit') {
+      decision = await roundsContinuePrompt({ node }, waiting.limit, signal);
+      if (decision.more && decision.always) noRoundLimit.set(c, agentPrefs(settings, c).agentId || '');
+    } else {
+      const { claim } = await hostedAction(c.id, id, { key: waiting.key, claim: true });
+      if (!claim) return;
+      let result;
+      try {
+        if (waiting.render) {
+          result = waiting.result;
+          await attachCanvasShot(result, waiting.render, c.id, waiting.call.name, signal);
+        } else {
+          result = await callTool(waiting.call, signal, c.id, {
+            assistantId: waiting.assistantId, callId: waiting.call.id, turn: waiting.round,
+          });
+        }
+      } catch (error) { result = { content: error.message, isError: true }; }
+      decision = { claim, result };
+    }
+    if (signal.aborted) return;
+    if (!interaction.browser) await refreshAgentSettings();
+    if (signal.aborted) return;
+    const outcome = await hostedAction(c.id, id, { key: waiting.key, ...decision });
+    if (outcome.ok && conversationGranted && !saveToolApproval(c.id, conversationGranted.agentId, conversationGranted.name)) {
+      toast('Could not save approval for future turns in this browser.', 'warn');
+    }
+  })().catch((error) => {
+    if (!signal.aborted) toast(error.message, 'err');
+  }).finally(() => {
+    if (hostedInteractions.get(c.id) === interaction) hostedInteractions.delete(c.id);
+  });
+}
+
+let checkingHostedInteraction = false;
+setInterval(async () => {
+  for (const [chatId, interaction] of hostedInteractions) {
+    if (!running(chatId) && serverManagedRun(chatId) !== interaction.id) interaction.controller.abort();
+  }
+  const c = chat();
+  const id = serverManagedRun(c?.id);
+  if (!id || running(c.id) || document.hidden || checkingHostedInteraction) return;
+  checkingHostedInteraction = true;
+  try { serviceHostedInteraction(c, id, (await hostedStatus(c.id, id)).waiting); }
+  catch { /* check again after reconnecting */ }
+  finally { checkingHostedInteraction = false; }
+}, 750);
+
+async function watchHostedTurn(c, id, signal) {
+  let steered = false;
+  for (;;) {
+    try {
+      const status = await hostedStatus(c.id, id, signal);
+      if (status.done) return;
+      if (!steered && steeringReady(c)) {
+        await hostedAction(c.id, id, { steer: true });
+        steered = true;
+      } else serviceHostedInteraction(c, id, status.waiting);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error.status && error.status < 500) throw error;
+    }
+    if (!(await sleep(500, signal))) signal.throwIfAborted();
+  }
+}
+
 async function run(c, user = null, continuedAssistant = null, { rewound = false } = {}) {
   // A mirrored run already owns the assistant message for this chat.
   if (running(c.id) || !chats.includes(c)) return;
@@ -416,6 +525,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       delete a.aborted;
       delete a.capped;
       delete a.awaiting;
+      delete a.runError;
       dismiss(roundsNotice);
       dismiss('rounds');
     } else {
@@ -427,6 +537,52 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     if (serverMode() && !await flushServerChats(false, c.id)) throw new Error('Save the chat before sending to the provider.');
     if (!continuedAssistant) await canvasSnapshot(a.id, c.id);
     signal.throwIfAborted();
+    if (await supportsHostedTurns(signal)) {
+      if (caps.tools) await Promise.all([waitForMcp(), refreshAgentSettings()]);
+      const tools = currentTools();
+      const messages = await prepareMessages(c, { p, caps, tools, signal, rewound });
+      const body = { stream: true, messages, tools: tools.length ? tools : sampling.tools };
+      if (settings.showStats || settings.showTurnStats) body.stream_options = { include_usage: true };
+      const profile = agentPrefs(settings, c);
+      const approvals = profile.approvalTools.filter((name) => hasToolApproval(c.id, profile.agentId, name));
+      const runId = uid();
+      live.runId = runId;
+      live.hosted = true;
+      if (chat() === c) renderThread();
+      const stop = () => { hostedInteractions.get(c.id)?.controller.abort(); killRun(runId); };
+      signal.addEventListener('abort', stop, { once: true });
+      try {
+        const postTurn = () => providerFetch(apiBase(p) + '/chat/completions', body, {
+          headers: { ...headers(p), 'x-aiui-run': runId }, signal, provider: p,
+          turn: { approvals, continued: !!continuedAssistant, unlimited: maxRounds === Infinity },
+        });
+        let accepted = false;
+        // A dropped response may have accepted the turn. Retry with the same
+        // id so a reconnect cannot double-run a model round or tool batch.
+        while (!accepted) {
+          signal.throwIfAborted();
+          try {
+            const response = await postTurn();
+            if (!response.ok) throw Object.assign(new Error((await response.json()).error?.message || 'Could not start the server turn'), { status: response.status });
+            accepted = true;
+          } catch (error) {
+            signal.throwIfAborted();
+            if (error.code === 'PROMPT_SAVE' || (error.status && error.status < 500)) throw error;
+            if (await hostedStatus(c.id, runId, signal).then((status) => !status.done, () => false)) break;
+            await sleep(1000, signal);
+          }
+        }
+        await watchHostedTurn(c, runId, signal);
+        await finishServerTurn(c, runId);
+        const result = c.messages.find((message) => message.id === a.id);
+        if (result?.runError) notify(result.runError, 'err', { id: turnNotice, title: `Turn failed in ${c.title}` });
+        else if (!result?.aborted && !result?.capped && settings.notifySound) chime();
+      } finally {
+        signal.removeEventListener('abort', stop);
+        hostedInteractions.get(c.id)?.controller.abort();
+      }
+      return;
+    }
     view = mountMessage(a, c.id, !!continuedAssistant, defaultReasoningEffort);
     // other tabs add the user turn (attachments included: they may save this
     // copy over the stored chat) and start showing this reply as it streams
@@ -738,25 +894,25 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     }
   } catch (err) {
     if (err.name === 'AbortError') {
-      if (a) { a.aborted = true; saveChats(); }
+      if (a && !live.hosted) { a.aborted = true; saveChats(); }
       dismiss(turnNotice);
     }
     else notify(String(err?.message || err), 'err', { id: turnNotice, title: `Turn failed in ${c.title}` });
   } finally {
     clearTimeout(progress.timer);
     view?.finish();
-    if (serverMode()) {
+    if (serverMode() && !live.hosted) {
       if (await flushServerChats(false, c.id) && live.runId) {
         await api('live-chats/' + encodeURIComponent(c.id) + '/finish', 'POST', { runId: live.runId }).catch(() => {});
       }
     }
-    else saveChats();
+    else if (!serverMode()) saveChats();
     runs.delete(c.id);
     releaseRequestPrefs(c);
     setBusy(false, c.id);
     // the finished turn replaces whatever the other tabs were mirroring:
     // they get the real message (with images, usage, totals) in one go
-    if (a) {
+    if (a && !live.hosted) {
       const { _liveCalls, ...done } = a; // _liveCalls is this tab's scratch state
       post('turn-end', { chatId: c.id, title: c.title, msg: done });
     }

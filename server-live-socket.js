@@ -35,7 +35,7 @@ function attachLiveSocket(server, workspace, liveChats) {
   }
 
   function runIndex() {
-    return [...liveChats.active.values()].map(({ chatId, id }) => ({ chatId, id }));
+    return [...liveChats.active.values()].map(({ chatId, id, managed }) => ({ chatId, id, managed }));
   }
 
   server.on('upgrade', (req, socket, head) => {

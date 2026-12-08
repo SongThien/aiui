@@ -98,9 +98,10 @@ function createCanvas(workspace, media) {
   };
 
   let toolQueue = Promise.resolve();
-  async function tool(id, body) {
+  async function tool(id, body, signal) {
     const { canvasToolsCall } = await import('./js/canvas-tool-core.mjs');
     const result = toolQueue.then(async () => {
+      signal?.throwIfAborted();
       if (!record('chats', id).value) throw fail(404, 'Chat unavailable');
       const key = body.meta?.assistantId;
       const writes = /^canvas__(?:create|edit|clear|pin_version|restore_version)$/.test(body.name);

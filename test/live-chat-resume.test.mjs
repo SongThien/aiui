@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import WebSocket from 'ws';
+import { agentFor, normalizeAgentSettings } from '../js/agents.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'aiui-live-chat-'));
 const provider = createServer(async (req, res) => {
@@ -17,6 +18,37 @@ const provider = createServer(async (req, res) => {
   if (!request.stream) {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: 'Test chat' } }] }));
+    return;
+  }
+  const lastUser = request.messages?.findLast((message) => message.role === 'user');
+  if (lastUser?.content === 'Record the canvas clip.') {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const result = request.messages.find((message) => message.tool_call_id === 'call_canvas_video');
+    const delta = result
+      ? { content: 'The canvas clip is ready.' }
+      : { tool_calls: [{ index: 0, id: 'call_canvas_video', function: {
+        name: 'canvas__render', arguments: '{"durationMs":500,"settleMs":0,"width":160,"height":120}',
+      } }] };
+    res.end('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n');
+    return;
+  }
+  const approvalTurn = lastUser?.content === 'Approve the canvas on another device.';
+  if (approvalTurn || lastUser?.content === 'Create a canvas in the background.') {
+    canvasGenerations++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta) => res.write('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n');
+    const callId = approvalTurn ? 'call_other_device_canvas' : 'call_background_canvas';
+    if (request.messages.some((message) => message.role === 'tool' && message.tool_call_id === callId)) {
+      send({ content: approvalTurn ? 'The approval was received.' : 'The canvas was created while disconnected.' });
+    } else {
+      assert.ok(request.tools.some((tool) => tool.function.name === 'canvas__create'));
+      send({ reasoning_content: 'Preparing the canvas.' });
+      if (!approvalTurn) await canvasToolReady;
+      send({ tool_calls: [{ index: 0, id: callId, function: {
+        name: 'canvas__create', arguments: JSON.stringify({ content: approvalTurn ? '# Approved on device two' : '# Background canvas' }),
+      } }] });
+    }
+    res.end('data: [DONE]\n\n');
     return;
   }
   generations++;
@@ -34,7 +66,9 @@ const provider = createServer(async (req, res) => {
 const { promise: secondPhrase, resolve: releaseSecond } = Promise.withResolvers();
 const { promise: secondWritten, resolve: markSecondWritten } = Promise.withResolvers();
 const { promise: finalPhrase, resolve: releaseFinal } = Promise.withResolvers();
+const { promise: canvasToolReady, resolve: releaseCanvasTool } = Promise.withResolvers();
 let generations = 0;
+let canvasGenerations = 0;
 let app, browser;
 
 try {
@@ -42,7 +76,7 @@ try {
   await once(provider, 'listening');
   const providerPath = join(dir, 'providers.json');
   writeFileSync(providerPath, JSON.stringify({ active: 'mock', providers: [{
-    id: 'mock', name: 'Test', preset: 'custom', model: 'mock',
+    id: 'mock', name: 'Test', preset: 'custom', model: 'mock', supportsTools: true,
     baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1',
   }] }));
   app = spawn(process.execPath, ['server.js'], {
@@ -175,10 +209,92 @@ try {
   await historyOnly.bringToFront();
   await historyOnly.getByText('First phrase. Second phrase. Final phrase.').waitFor();
   assert.equal(generations, 1);
+  // Close every viewer before the model emits the canvas call. The server
+  // must write the canvas, run the next model round, and save the answer.
+  await reopened.close();
+  await historyOnly.locator('#input').fill('Create a canvas in the background.');
+  const canvasStart = historyOnly.waitForRequest((request) => request.url() === origin + '/api/generate' && !!request.postDataJSON()?.turn);
+  await historyOnly.locator('#btnSend').click();
+  const initialRequest = await canvasStart;
+  const initialTurn = initialRequest.postDataJSON();
+  const initialRunId = initialRequest.headers()['x-aiui-run'];
+  await historyOnly.waitForFunction(() => document.querySelector('.msg.assistant:last-child .run.live'));
+  const canvasChatUrl = historyOnly.url();
+  const canvasChatId = /#c=(\w+)/.exec(canvasChatUrl)[1];
+  await historyOnly.close();
+  releaseCanvasTool();
+  const chatsApi = origin + '/api/chats/' + canvasChatId;
+  let saved;
+  for (let i = 0; i < 80; i++) {
+    saved = (await (await session.request.get(chatsApi)).json()).value.messages.at(-1);
+    if (saved.content.includes('The canvas was created while disconnected.')) break;
+    await delay(200);
+  }
+  assert.equal(saved.content, 'The canvas was created while disconnected.');
+  assert.equal(saved.toolCalls.length, 1);
+  assert.equal(saved.toolCalls[0].name, 'canvas__create');
+  assert.equal(saved.toolCalls[0].isError, false);
+  assert.equal(canvasGenerations, 2);
+  const canvas = await (await session.request.get(origin + '/api/canvas/' + canvasChatId)).json();
+  assert.equal(canvas.value.content, '# Background canvas');
+  const caughtUp = await session.newPage();
+  await caughtUp.goto(canvasChatUrl);
+  await caughtUp.getByText('The canvas was created while disconnected.').waitFor();
+  console.log('PASS  Canvas edit and follow-up model round completed with every browser tab closed');
+
+  // Separate browser contexts use different cookies and cannot share tab messages.
+  const deviceTwo = await browser.newContext();
+  await deviceTwo.addInitScript(() => localStorage.setItem('aiui.hello', '1'));
+  const signIn = await deviceTwo.request.post(origin + '/api/auth/login', {
+    data: { username: 'admin', password: 'live-chat-test-password' },
+  });
+  assert.equal(signIn.ok(), true);
+  assert.notDeepEqual(await session.cookies(origin), await deviceTwo.cookies(origin));
+  const prefs = normalizeAgentSettings(await (await session.request.get(origin + '/api/settings')).json() || {});
+  const activeAgent = agentFor(prefs, (await (await session.request.get(chatsApi)).json()).value);
+  activeAgent.approvalTools = ['canvas__create'];
+  assert.equal((await session.request.put(origin + '/api/settings', { data: prefs })).ok(), true);
+  await caughtUp.reload();
+  await caughtUp.getByText('The canvas was created while disconnected.').waitFor();
+  await caughtUp.locator('#input').fill('Approve the canvas on another device.');
+  await caughtUp.locator('#btnSend').click();
+  const promptText = 'Approval required for canvas__create';
+  await caughtUp.locator('.tool-approval').getByText(promptText).waitFor();
+  const replay = await deviceTwo.request.post(origin + '/api/generate', {
+    data: initialTurn, headers: { 'x-aiui-run': initialRunId },
+  });
+  assert.equal(replay.ok(), true);
+  assert.equal(canvasGenerations, 3, 'retrying the completed start leaves the next turn paused for approval');
+  assert.equal((await (await session.request.get(origin + '/api/canvas/' + canvasChatId)).json()).value.content, '# Background canvas');
+  const otherDevice = await deviceTwo.newPage();
+  await otherDevice.goto(canvasChatUrl);
+  const approval = otherDevice.locator('.tool-approval');
+  await approval.getByText(promptText).waitFor();
+  await approval.getByRole('button', { name: 'Approve once' }).click();
+  await otherDevice.getByText('The approval was received.').waitFor();
+  await caughtUp.getByText('The approval was received.').waitFor();
+  assert.equal(await caughtUp.locator('.tool-approval').count(), 0);
+  assert.equal(canvasGenerations, 4, 'the approval releases one tool round on the server');
+  assert.equal((await (await deviceTwo.request.get(origin + '/api/canvas/' + canvasChatId)).json()).value.content, '# Approved on device two');
+  console.log('PASS  A separate browser session saw and approved the same live tool call');
+  await otherDevice.locator('#btnSend').waitFor();
+  await otherDevice.locator('#input').fill('Record the canvas clip.');
+  await otherDevice.locator('#btnSend').click();
+  await caughtUp.getByText('The canvas clip is ready.').waitFor();
+  const recordedChat = (await (await session.request.get(chatsApi)).json()).value;
+  const recorded = recordedChat.messages.at(-1).toolCalls[0];
+  assert.equal(recorded.isError, false);
+  assert.equal(recorded.media[0].kind, 'video');
+  const clip = await session.request.get(origin + '/api/media/' + recorded.media[0].id + '/original');
+  assert.equal(clip.ok(), true);
+  assert.match(clip.headers()['content-type'], /^video\/(?:webm|mp4)$/);
+  assert.ok((await clip.body()).length > 100);
+  console.log('PASS  A canvas clip recorded on one device is stored and available to the other device');
   console.log('PASS  WebSocket authentication, offline reconnection, duplicate tab, and detached HTTP stream recovery');
 } finally {
   releaseSecond();
   releaseFinal();
+  releaseCanvasTool();
   await browser?.close();
   provider.close();
   if (app?.exitCode === null) {

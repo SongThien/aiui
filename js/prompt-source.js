@@ -5,12 +5,12 @@ const plans = new WeakMap();
 
 export function useStoredPrompt(messages, chat, provider, delta, expectedHead) {
   if (serverMode()) {
-    const { vision, think, tools, video } = capsOf(provider);
+    const { vision, think, tools, video, ctx } = capsOf(provider);
     const sendOriginalVideo = requestPrefs(chat).sendOriginalVideo !== false;
     const plan = async (refresh) => {
       const head = await savedPromptHead(chat, refresh || expectedHead != null);
       if (expectedHead != null && expectedHead !== head) throw new Error('Context changed. Reopen the panel and try again.');
-      return { chatId: chat.id, head, delta: { ...delta, caps: { vision, think, tools, video }, sendOriginalVideo } };
+      return { chatId: chat.id, head, delta: { ...delta, caps: { vision, think, tools, video, ctx }, sendOriginalVideo } };
     };
     plan.revision = () => chatPromptRevision(chat);
     plans.set(messages, plan);

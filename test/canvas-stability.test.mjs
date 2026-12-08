@@ -135,6 +135,16 @@ try {
   await page.waitForTimeout(400);
   ok('canvas__render with force_restart:false keeps the live frame', (await paints()) === afterMarker, `${afterMarker} → ${await paints()}`);
 
+  const recorded = await page.evaluate(async () => {
+    const { callTool } = await import('/js/mcp.js');
+    const frame = document.querySelector('#canvasView .canvas-frame');
+    const result = await callTool({ id: 'record-live', name: 'canvas__render',
+      args: '{"force_restart":false,"settleMs":0,"durationMs":500}' });
+    return !result.isError && result.media?.some(({ kind }) => kind === 'video')
+      && document.querySelector('#canvasView .canvas-frame') === frame;
+  });
+  ok('recording the live canvas keeps the running frame', recorded && (await paints()) === afterMarker);
+
   // the network-access toggle is a real change: the CSP flips and the pane repaints
   await page.evaluate(() => {
     document.getElementById('openSettings').click();

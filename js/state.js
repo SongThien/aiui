@@ -5,7 +5,7 @@ import { closePops, fillSettings, renderModelPop, renderToolGroups, stampActiveP
 import { $, dismiss, notify, uid } from './util.js';
 import { renderAttachments } from './attachments.js';
 import { autoGrow } from './main.js';
-import { loadCanvas } from './canvas.js';
+import { canvasLive, loadCanvas } from './canvas.js';
 import { canvasDocDelete, canvasDocGet, forgetServerCanvas } from './canvas-store.js';
 import { migrateLocalMedia } from './media-store.js';
 import { mediaDeleteAll, mediaDeleteChat } from './media.js';
@@ -747,7 +747,7 @@ export function startServerChatSync() {
     try {
       const before = { ...chat() };
       const offset = chatHistoryOffset(before);
-      const updated = await serverChats.pull(chats, (id) => running(id), deletedChats);
+      const updated = await serverChats.pull(chats, (id) => running(id) && !serverRuns.get(id)?.managed, deletedChats);
       lastPull = Date.now();
       if (updated.size) {
         if (activeId && !chat()) newChat();
@@ -767,7 +767,9 @@ export function startServerChatSync() {
         }
         if (!activeId) renderThread();
       }
-      if (!running(activeId)) await loadCanvas({ silent: true });
+      const live = serverRuns.get(activeId);
+      const previewing = live?.managed && live.cur?.calls?.some((call) => call.name === 'canvas__create' && call.result == null);
+      if ((!running(activeId) || live?.managed) && !previewing) await loadCanvas({ silent: true });
       if (!flushTimer) await flushServerChats();
     } catch (error) {
       if (error.status === 401) location.reload();
@@ -793,11 +795,11 @@ export function startServerChatSync() {
         const { watch, runs } = pendingSnapshot;
         pendingSnapshot = undefined;
         if (watch === (watching || '')) {
-          const next = new Map(runs.filter((run) => !running(run.chatId)).map((run) => [run.chatId, run]));
+          const next = new Map(runs.filter((run) => run.managed || !running(run.chatId)).map((run) => [run.chatId, run]));
           const before = serverRuns.get(watching);
           const after = next.get(watching);
           indexChanged ||= next.size !== serverRuns.size || [...next].some(([id, run]) => serverRuns.get(id)?.id !== run.id);
-          force ||= before?.id !== after?.id;
+          force ||= before?.id !== after?.id || before?.roundCount !== after?.roundCount;
           replyChanged = before?.id !== after?.id || before?.version !== after?.version || before?.msgId !== after?.msgId;
           serverRuns = next;
         }
@@ -809,6 +811,8 @@ export function startServerChatSync() {
         if (replyChanged || !activeId || force) {
           const msgId = (serverRuns.get(activeId) || tabRuns.get(activeId))?.msgId;
           if (!renderLiveProgress(activeId, msgId)) renderThread();
+          const preview = serverRuns.get(activeId)?.cur?.calls?.find((call) => call.name === 'canvas__create' && call.result == null);
+          if (preview) canvasLive(preview.name, preview.args, activeId);
         }
       }
     } finally {
@@ -1127,15 +1131,22 @@ let serverRuns = new Map();
 const isRemoteRunning = (id) => !running(id) && (remoteRuns.has(id) || serverRuns.has(id) || tabRuns.has(id));
 export const remoteServerRunId = (id) => serverRuns.get(id)?.id || '';
 
+export const serverManagedRun = (id) => serverRuns.get(id)?.managed ? serverRuns.get(id).id : '';
+export async function finishServerTurn(c, id) {
+  if (!chats.includes(c)) return;
+  await serverChats.rebase(c);
+  if (serverRuns.get(c.id)?.id === id) serverRuns.delete(c.id);
+  if (activeId === c.id) void loadCanvas({ silent: true });
+}
 export function serverLiveMessage(chatId, message) {
   const run = serverRuns.get(chatId);
   const tabRun = tabRuns.get(chatId);
-  if (running(chatId) || (run?.msgId !== message.id && tabRun?.msgId !== message.id)) return message;
+  if ((running(chatId) && !run?.managed) || (run?.msgId !== message.id && tabRun?.msgId !== message.id)) return message;
   const live = { ...message };
   const rounds = message.rounds || [];
   if (run?.msgId === message.id && run.cur) {
     live.serverLive = true;
-    applyRemoteProgress(live, { rounds, cur: rounds.length <= run.roundCount ? run.cur : null });
+    applyRemoteProgress(live, { rounds, cur: (run.managed ? rounds.length === run.roundCount : rounds.length <= run.roundCount) ? run.cur : null });
   } else {
     applyRemoteProgress(live, { rounds: tabRun?.rounds || rounds, cur: tabRun?.cur });
   }

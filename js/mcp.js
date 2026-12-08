@@ -1,6 +1,7 @@
 /* MCP tool discovery/invocation and the MCP settings list. */
 import { chat, load, requestPrefs, settings } from './state.js';
 import { headers, send } from './chat.js';
+import { flattenMcpResult } from './mcp-result.mjs';
 import { $, dismiss, notify, toast } from './util.js';
 import { canvasDocument, captureCanvasRender, typedDocument } from './canvas.js';
 import { canvasToolDefs, canvasToolsCall, isCanvasTool } from './canvas-tools.js';
@@ -222,6 +223,23 @@ async function attachCanvasShot(out, render, sid, label, signal) {
     // live pane, so the picture the model gets is the one the user is looking at
     const shot = await captureCanvasRender(render, sid, signal);
     signal?.throwIfAborted();
+    if (shot.video) {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(shot.video);
+      });
+      signal?.throwIfAborted();
+      const extension = shot.video.type === 'video/mp4' ? 'mp4' : 'webm';
+      const rec = await mediaPut({ kind: 'video', dataUrl, mimeType: shot.video.type, name: (label || 'canvas') + '.' + extension }, storeCtx(sid, label));
+      signal?.throwIfAborted();
+      if (!rec) throw new Error('The recorded clip could not be stored.');
+      out.content += '\n\n' + mediaLine(rec);
+      out.media = [...(out.media || []), mediaRef(rec)];
+      if (shot.log) out.content += '\n\nConsole output while the document ran:\n' + shot.log;
+      return out;
+    }
     // only a decodeable raster rides inline — see the attach loop in callTool
     if (!serverMode() && await inlinable(shot.png)) out.images = [await modelCopy(shot.png), ...(out.images || [])];
     // The document's console output rides along as text: a script that threw,
@@ -414,7 +432,7 @@ function snapshotBootstrap(settleMs) {
 function liveCaptureBootstrap() {
   addEventListener('message', (ev) => {
     const d = ev.data;
-    if (!d || d.__aiuiSnap !== 1) return;
+    if (ev.source !== parent || !d || d.__aiuiSnap !== 1) return;
     const id = d.id;
     // Deferred one task so the frame can finish whatever it is mid-way through.
     const reply = (msg) => setTimeout(() => { try { parent.postMessage({ __aiuiSnap: 1, id, ...msg }, '*'); } catch {} }, 0);
@@ -422,17 +440,34 @@ function liveCaptureBootstrap() {
       // Pixels of a live <canvas>/<video> don't survive cloning (and an SVG image
       // can't load them anyway), so they travel separately and get composited back
       // on by the parent, at their on-screen position.
-      const canvases = [], videos = [], frames = [];
-      const mark = (sel, list) => {
-        document.querySelectorAll(sel).forEach((el) => { el.setAttribute('data-aiui-idx', String(list.push(el) - 1)); });
-      };
-      mark('canvas', canvases); mark('video', videos); mark('iframe', frames);
+      const canvases = document.querySelectorAll('canvas');
+      const videos = document.querySelectorAll('video');
+      const frames = document.querySelectorAll('iframe');
       const clone = document.documentElement.cloneNode(true);
-      document.querySelectorAll('[data-aiui-idx]').forEach((el) => el.removeAttribute('data-aiui-idx'));
+      const animations = d.sampleMotion ? document.getAnimations?.() : null;
+      if (animations?.length) {
+        const nodes = [document.documentElement, ...document.documentElement.querySelectorAll('*')];
+        const copies = [clone, ...clone.querySelectorAll('*')];
+        const byElement = new Map(nodes.map((node, index) => [node, copies[index]]));
+        for (const animation of animations) {
+          const effect = animation.effect;
+          const copy = byElement.get(effect?.target);
+          if (!copy?.style || effect.pseudoElement || !effect.getKeyframes) continue;
+          const computed = getComputedStyle(effect.target);
+          for (const frame of effect.getKeyframes()) {
+            for (const property of Object.keys(frame)) {
+              if (['offset', 'computedOffset', 'easing', 'composite'].includes(property)) continue;
+              const css = property.startsWith('--') ? property : property.replace(/[A-Z]/g, (letter) => '-' + letter.toLowerCase());
+              copy.style.setProperty(css, computed.getPropertyValue(css), 'important');
+            }
+          }
+        }
+        const style = document.createElement('style');
+        style.textContent = '*,*::before,*::after{animation:none !important;transition:none !important}';
+        (clone.querySelector('head') || clone).appendChild(style);
+      }
       const bitmaps = [];
-      const grab = (node, list, kind) => {
-        const el = list[+node.getAttribute('data-aiui-idx') || 0];
-        if (!el) return;
+      const grab = (el, kind) => {
         try {
           const box = el.getBoundingClientRect();
           if (!box.width || !box.height) return;
@@ -448,22 +483,21 @@ function liveCaptureBootstrap() {
           bitmaps.push({ src, x: box.left, y: box.top, w: box.width, h: box.height });
         } catch { /* tainted by cross-origin pixels: nothing we can do about it */ }
       };
-      clone.querySelectorAll('canvas').forEach((c) => grab(c, canvases, 'canvas'));
-      clone.querySelectorAll('video').forEach((c) => grab(c, videos, 'video'));
-      clone.querySelectorAll('iframe').forEach((f) => {
+      canvases.forEach((canvas) => grab(canvas, 'canvas'));
+      videos.forEach((video) => grab(video, 'video'));
+      clone.querySelectorAll('iframe').forEach((f, index) => {
         // A cloned iframe would re-navigate to a blank page: swap it for a box the
         // size the live one is, so the rest of the layout holds.
-        const el = frames[+f.getAttribute('data-aiui-idx') || 0];
-        const box = el ? el.getBoundingClientRect() : { width: 0, height: 0 };
+        const box = frames[index].getBoundingClientRect();
         const ph = document.createElement('div');
         ph.setAttribute('style', `${f.getAttribute('style') || ''};width:${box.width}px;height:${box.height}px`);
         f.replaceWith(ph);
       });
       clone.querySelectorAll('script, audio, embed, object').forEach((n) => n.remove());
-      clone.querySelectorAll('[data-aiui-idx]').forEach((n) => n.removeAttribute('data-aiui-idx'));
       // XMLSerializer, not outerHTML: the raster embeds this in an SVG document,
       // which is parsed as XML, so void tags must be self-closed and entities escaped.
-      reply({ html: new XMLSerializer().serializeToString(clone), bitmaps });
+      reply({ html: new XMLSerializer().serializeToString(clone), bitmaps,
+        logs: d.sampleMotion ? window.__aiuiConsole?.() : undefined });
     } catch (err) {
       reply({ error: String((err && err.message) || err) });
     }
@@ -561,7 +595,7 @@ async function snapshotSvg({ content, doc = '', type = 'html', mime, width = 102
    bitmaps itself). `repair` re-captures the document with the preview's lenient
    HTML parser, for the rare source the strict XML parser refuses. Returns the PNG
    data URL plus the console text the run produced (see renderLogs). */
-async function rasterFromSvg({ svg, bitmaps = [], width, height, needsRun = true, repair = null, logs = null }) {
+async function rasterSurface({ svg, bitmaps = [], width, height, needsRun = true, repair = null, logs = null }) {
   const load = (s) => new Promise((resolve, reject) => {
     const im = new Image();
     im.decoding = 'sync';
@@ -601,7 +635,12 @@ async function rasterFromSvg({ svg, bitmaps = [], width, height, needsRun = true
       ctx.drawImage(bi, b.x * sx, b.y * sy, b.w * sx, b.h * sy);
     } catch { /* the grab was tainted or empty: leave the hole rather than fail the render */ }
   }
-  return { png: surface.toDataURL('image/png'), log: renderLogs(logs) };
+  return { surface, log: renderLogs(logs) };
+}
+
+async function rasterFromSvg(options) {
+  const { surface, log } = await rasterSurface(options);
+  return { png: surface.toDataURL('image/png'), log };
 }
 
 /* The console half of a render: the captured entries as compact text for the
@@ -632,23 +671,6 @@ async function rasterizeCanvas(opts) {
    line the model can quote, an unstorable one keeps a description of what was
    dropped (a 20 MB video the browser refused to keep is still worth telling the
    model about). `refs` is position-for-position with result.content. */
-function flattenMcpResult(result, refs = []) {
-  if (!result) return '(empty result)';
-  const bits = [];
-  (result.content || []).forEach((item, i) => {
-    if (item.type === 'text') bits.push(item.text);
-    else if (refs[i]) bits.push(refs[i]);
-    else if (item.type === 'image') bits.push(`[image ${item.mimeType} ${item.data?.length ?? 0} bytes — not stored in this browser]`);
-    else if (item.type === 'audio') bits.push(`[audio ${item.mimeType} — not stored in this browser]`);
-    else if (item.type === 'video') bits.push(`[video ${item.mimeType} — not stored in this browser]`);
-    else if (item.type === 'resource') bits.push(`[resource ${item.resource?.uri ?? ''}]\n${item.resource?.text ?? ''}`);
-    else bits.push(JSON.stringify(item));
-  });
-  if (result.structuredContent) bits.push(JSON.stringify(result.structuredContent, null, 2));
-  const s = bits.filter(Boolean).join('\n').trim();
-  return s.length > 40000 ? s.slice(0, 40000) + '\n…(truncated)' : (s || '(empty result)');
-}
-
 /* ------------------------------ canvas pane ------------------------------ */
 /* The canvas lives in this browser: one document per chat in the chat's own
    record (js/canvas-store.js), read and written by this pane and by the canvas
@@ -858,4 +880,4 @@ $('mcpAddBtn').onclick = async () => {
   await loadMcpList();
 };
 
-export { activeTools, waitForMcp, callTool, closeMcpEditor, consoleCaptureBootstrap, flattenMcpResult, foreignSvg, liveCaptureBootstrap, loadMcp, loadMcpList, mcpAddMode, mcpServers, mcpTools, nsName, rasterFromSvg, rasterizeCanvas, renderMcpList, snapshotBootstrap };
+export { activeTools, waitForMcp, attachCanvasShot, callTool, closeMcpEditor, consoleCaptureBootstrap, flattenMcpResult, foreignSvg, liveCaptureBootstrap, loadMcp, loadMcpList, mcpAddMode, mcpServers, mcpTools, nsName, rasterFromSvg, rasterizeCanvas, rasterSurface, renderMcpList, snapshotBootstrap };

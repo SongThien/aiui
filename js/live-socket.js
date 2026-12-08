@@ -10,6 +10,9 @@ export function connectLiveChats(initialWatch, onSnapshot, onSignInRequired) {
   let expiresAt = 0;
   let retryMs = 500;
   let suspended = false;
+  let receivedSnapshot = false;
+  let fallbackPending = false;
+  let fallbackUnavailable = false;
 
   function disconnect() {
     clearTimeout(retryTimer);
@@ -17,6 +20,7 @@ export function connectLiveChats(initialWatch, onSnapshot, onSignInRequired) {
     retryTimer = undefined;
     const previous = socket;
     socket = undefined;
+    receivedSnapshot = false;
     previous?.close();
   }
 
@@ -57,6 +61,7 @@ export function connectLiveChats(initialWatch, onSnapshot, onSignInRequired) {
       expireAfter(SILENCE_MS);
       if (message.watch !== watch || !Array.isArray(message.runs)) return;
       retryMs = 500;
+      receivedSnapshot = true;
       onSnapshot(message, firstSnapshot);
       firstSnapshot = false;
     });
@@ -75,6 +80,22 @@ export function connectLiveChats(initialWatch, onSnapshot, onSignInRequired) {
     connect();
   }
 
+  async function pullWhileDisconnected() {
+    if (receivedSnapshot || fallbackPending || fallbackUnavailable || suspended || document.hidden || !navigator.onLine) return;
+    const currentWatch = watch;
+    fallbackPending = true;
+    try {
+      const response = await fetch('/api/live-chats/status?watch=' + encodeURIComponent(currentWatch), { cache: 'no-store' });
+      if (response.status === 401) { onSignInRequired(); return; }
+      if (response.status === 404) fallbackUnavailable = true;
+      if (!response.ok) return;
+      const snapshot = await response.json();
+      if (!receivedSnapshot && !suspended && watch === currentWatch) onSnapshot(snapshot, false);
+    } catch { /* WebSocket or the next poll can still reconnect */ }
+    finally { fallbackPending = false; }
+  }
+
+  setInterval(() => void pullWhileDisconnected(), 900);
   addEventListener('offline', disconnect);
   addEventListener('online', () => {
     disconnect();
