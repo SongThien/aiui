@@ -271,7 +271,7 @@ text. The model gets eight tools:
 | `canvas__create` | replace the whole document (whatever matches the canvas type: HTML fragment, `<svg>`, markdown, mermaid source, code…) |
 | `canvas__edit` | surgical in-place edit: literal text replacement (`find`/`replace`/`all`), optionally narrowed to a `from`/`to` line range so identical text elsewhere is left alone |
 | `canvas__clear` | empty the document (and reset its type to html) |
-| `canvas__render` | capture a PNG or record a playable video clip (`durationMs`/`fps`), with optional `width`/`height`/`settleMs`/`type` and per-render `vars`/`script` |
+| `canvas__render` | capture a PNG or record a playable video clip (`durationMs`/`fps`), with optional `width`/`height`/`captureAfterMs`/`type` and per-render `vars`/`script` |
 | `canvas__list_versions` | list pinned versions and their IDs without changing the canvas |
 | `canvas__pin_version` | commit the document as it stands: a labelled copy in the chat's canvas record (no `label` lists what is pinned) |
 | `canvas__restore_version` | check a pin out — the document becomes that copy again (no `id` lists the pins, `id:"newest"` takes the latest) |
@@ -284,7 +284,7 @@ replacement itself is still text, and everything outside the range is untouched.
 is byte-for-byte.
 
 Pass `durationMs` to record a silent video clip. For example,
-`{"durationMs": 5000, "settleMs": 500, "fps": 10}` waits half a second and
+`{"durationMs": 5000, "captureAfterMs": 500, "fps": 10}` waits half a second and
 then records for five seconds. The clip is attached to the tool card as MP4
 or WebM, depending on browser support. A fresh recording runs in a preview
 frame. Use `force_restart: false` to record from the open live pane when it
@@ -294,13 +294,14 @@ longest edge is capped at 1280 px, with its aspect ratio preserved.
 
 `render` rasterizes **in the browser** (the page is the render engine): the
 document first runs once in a throwaway sandboxed iframe, so **scripts execute** —
-a game's `<canvas>`, a D3 chart, anything animated — and the *settled* DOM is
-snapshotted and wrapped in an SVG `foreignObject`. Pass `settleMs` (0–60000,
-default 1200; out-of-range values clamp to the bound, not the default) to wait
-longer for a slow build or an animation to reach a representative frame — CSS
-animations and transitions are frozen at the frame the wait lands on (their
-progress is baked into inline styles, so the snapshot keeps it instead of
-replaying the animation from zero). Pass `type` (`"auto"`, `"svg"`, `"html"`) to override how the
+a game's `<canvas>`, a D3 chart, anything animated — and the DOM at capture time is
+snapshotted and wrapped in an SVG `foreignObject`. Set `captureAfterMs` to 3000 to
+capture after a three-second delay. The default is 1200 ms and values are clamped
+to 0–60000 ms. The timer starts when the live pane is requested, when a fresh
+page loads (with a three-second fallback for slow loads), or when an `after_load`
+script finishes. The PNG samples CSS animations and transitions at capture time,
+including animations that loop indefinitely. Static PNGs may skip the delay.
+Existing calls can still pass `settleMs`. Pass `type` (`"auto"`, `"svg"`, `"html"`) to override how the
 document is treated — **the default is the canvas's stored type** (set from the
 canvas pane; markdown/mermaid/code/xml/plaintext documents are turned into the
 same HTML the preview runs before rasterizing), and `auto` detects an `<svg>`

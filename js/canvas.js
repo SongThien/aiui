@@ -822,6 +822,27 @@ function showInjectedRender(page) {
 
 const CAPTURE_MAX = 4096;
 
+function waitForCapture(delay, signal) {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, delay);
+    const abort = () => { clearTimeout(timer); reject(signal.reason); };
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
+
+function liveFrameForRender(render, sid) {
+  if (render.force_restart === false && !render.inject?.vars && !render.inject?.script && sid === canvasSession()
+    && render.type === canvas.type && render.content === canvas.content
+    && !versionPreview && !canvas.editing) {
+    return $('canvasView').querySelector('.canvas-frame');
+  }
+  return null;
+}
+
 async function captureCanvasRender(render, sid, signal) {
   signal?.throwIfAborted();
   const box = paneBox();
@@ -831,7 +852,8 @@ async function captureCanvasRender(render, sid, signal) {
   const mime = render.mime || (type === 'svg' ? 'image/svg+xml' : 'text/html');
   const content = render.content ?? canvas.content; // a background run: use its own chat's document
   if (!content.trim()) throw new Error('the canvas is empty — write something before rendering it');
-  const settleMs = Number.isFinite(render.settleMs) ? Math.max(0, Math.min(60000, render.settleMs)) : 1200;
+  const delay = render.captureAfterMs ?? render.settleMs;
+  const captureAfterMs = Number.isFinite(delay) ? Math.max(0, Math.min(60000, delay)) : 1200;
   // A render that is only there to look at is no reason to start the document
   // over: the user's live frame is the better picture, and a game reset by a
   // screenshot is a broken feature. Anything else (the default) is a real run —
@@ -841,28 +863,32 @@ async function captureCanvasRender(render, sid, signal) {
   if (Number.isFinite(render.durationMs) && render.durationMs > 0) {
     const durationMs = Math.max(250, Math.min(60000, render.durationMs));
     const fps = Number.isFinite(render.fps) ? Math.max(4, Math.min(20, render.fps)) : 10;
-    return captureCanvasVideo({ ...render, content, width, height, settleMs, durationMs, fps }, sid, injects, signal);
+    return captureCanvasVideo({ ...render, content, type, width, height, captureAfterMs, durationMs, fps }, sid, signal);
   }
-  if (render.force_restart === false && !injects) {
+  const liveRender = { ...render, content, type };
+  const liveFrame = liveFrameForRender(liveRender, sid);
+  if (liveFrame) {
+    if (captureAfterMs) await waitForCapture(captureAfterMs, signal);
     try {
-      const snap = await liveSnapshot(signal);   // the pane's running frame answers (liveCaptureBootstrap)
-      const shot = await rasterFromSvg({ svg: foreignSvg(snap.html, width, height), bitmaps: snap.bitmaps, width, height, needsRun: true });
-      signal?.throwIfAborted();
-      return { ...shot, width, height };   // the pane is left exactly as it was
+      if (liveFrame === liveFrameForRender(liveRender, sid)) {
+        const snap = await liveSnapshot(signal, liveFrame, true);
+        const shot = await rasterFromSvg({ svg: foreignSvg(snap.html, width, height), bitmaps: snap.bitmaps, logs: snap.logs, width, height, needsRun: true });
+        signal?.throwIfAborted();
+        return { ...shot, width, height };
+      }
     } catch (error) { if (error.name === 'AbortError') throw error; /* nothing live to capture: run it fresh */ }
   }
   // An injected script has no meaning outside the page it runs in: the stored
   // document is untouched, the capture runs the page, and the pane shows that
   // page instead of the document the render isn't. So the page is built once
   // here and handed to the throwaway frame as the finished document — the
-  // snapshot bootstrap rides along in it, which is what settles the run and
-  // brings its console back.
+  // snapshot bootstrap takes the timed snapshot and brings its console back.
   const page = injects
-    ? await canvasRenderDocument({ ...render, content, type, mime }, `<script>(${snapshotBootstrap.toString()})(${settleMs});</script>`)
+    ? await canvasRenderDocument({ ...render, content, type, mime }, `<script>(${snapshotBootstrap.toString()})(${captureAfterMs});</script>`)
     : '';
   signal?.throwIfAborted();
   const afterLoad = render.inject?.scriptTiming === 'after_load';
-  const shot = await rasterizeCanvas({ content, doc: page, type, mime, width, height, settleMs, afterLoad, signal });
+  const shot = await rasterizeCanvas({ content, doc: page, type, mime, width, height, captureAfterMs, afterLoad, signal });
   signal?.throwIfAborted();
   if (page && sid === canvasSession() && canvas.open && !versionPreview && !canvas.editing) {
     const preview = await canvasRenderDocument({ ...render, content, type, mime });
@@ -913,11 +939,9 @@ function loadVideoFrame(frame, page, afterLoad, signal) {
   });
 }
 
-async function captureCanvasVideo(render, sid, injects, signal) {
-  const { content, type, width, height, settleMs } = render;
-  const live = render.force_restart === false && !injects && sid === canvasSession()
-    && type === canvas.type && content === canvas.content
-    && !versionPreview && !canvas.editing && $('canvasView').querySelector('.canvas-frame');
+async function captureCanvasVideo(render, sid, signal) {
+  const { width, height, captureAfterMs } = render;
+  const live = liveFrameForRender(render, sid);
   const frame = live || document.createElement('iframe');
   try {
     if (!live) {
@@ -929,15 +953,7 @@ async function captureCanvasVideo(render, sid, injects, signal) {
       const page = await resolveMediaRefs(await canvasRenderDocument(render, boot));
       await loadVideoFrame(frame, page, render.inject?.scriptTiming === 'after_load', signal);
     }
-    if (settleMs) {
-      await new Promise((resolve, reject) => {
-        signal?.throwIfAborted();
-        const finish = () => { signal?.removeEventListener('abort', abort); resolve(); };
-        const timer = setTimeout(finish, settleMs);
-        const abort = () => { clearTimeout(timer); reject(signal.reason); };
-        signal?.addEventListener('abort', abort, { once: true });
-      });
-    }
+    if (captureAfterMs) await waitForCapture(captureAfterMs, signal);
     return await recordCanvasVideo(async (captureSignal) => {
       const snap = await liveSnapshot(captureSignal, frame, true);
       return rasterSurface({ svg: foreignSvg(snap.html, width, height), bitmaps: snap.bitmaps, logs: snap.logs, width, height });

@@ -28,7 +28,7 @@ try {
         gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
       });
     <\/script>`;
-    const shot = await rasterizeCanvas({ content, type: 'html', mime: 'text/html', width: 80, height: 80, settleMs: 500 });
+    const shot = await rasterizeCanvas({ content, type: 'html', mime: 'text/html', width: 80, height: 80, captureAfterMs: 500 });
     const img = new Image(); img.src = shot.png; await img.decode();
     const canvas = document.createElement('canvas'); canvas.width = 80; canvas.height = 80;
     const ctx = canvas.getContext('2d'); ctx.drawImage(img, 0, 0);
@@ -36,6 +36,29 @@ try {
   });
   assert.deepEqual(result.pixel, [255, 0, 0, 255], result.log);
   console.log('WebGL pixels survive until canvas__render captures them.');
+  const animation = await page.evaluate(async () => {
+    const { captureCanvasRender } = await import('/js/canvas.js');
+    const content = `<style>body{margin:0;padding:0}canvas{display:block}</style><canvas width="48" height="48"></canvas><script>
+      const ctx = document.querySelector('canvas').getContext('2d');
+      const start = performance.now();
+      function draw() {
+        ctx.fillStyle = performance.now() - start < 250 ? '#f00' : '#00f';
+        ctx.fillRect(0, 0, 48, 48);
+        requestAnimationFrame(draw);
+      }
+      draw();
+    <\/script>`;
+    const pixelAfter = async captureAfterMs => {
+      const { png } = await captureCanvasRender({ content, width: 48, height: 48, captureAfterMs }, 'test');
+      const image = new Image(); image.src = png; await image.decode();
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d'); ctx.drawImage(image, 0, 0);
+      return [...ctx.getImageData(12, 12, 1, 1).data];
+    };
+    return [await pixelAfter(50), await pixelAfter(400)];
+  });
+  assert.deepEqual(animation, [[255, 0, 0, 255], [0, 0, 255, 255]]);
+  console.log('The capture delay picks different frames of a continuously running canvas.');
   const injection = await page.evaluate(async () => {
     const { canvasToolsCall } = await import('/js/canvas-tool-core.mjs');
     const { captureCanvasRender } = await import('/js/canvas.js');

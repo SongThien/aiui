@@ -124,14 +124,14 @@ try {
   await page.waitForTimeout(800);
   ok('regenerate with an unchanged canvas does not repaint', (await paints()) === afterMarker, `${afterMarker} → ${await paints()}`);
 
-  // canvas__render of the very document on screen: fresh raster for the model,
-  // but the user's running frame is left alone
+  // The live capture waits for the requested delay without restarting the pane.
   const rendered = await page.evaluate(async () => {
     const { callTool } = await import('/js/mcp.js');
-    const r = await callTool({ id: 'probe', name: 'canvas__render', args: '{"force_restart":false}' });
-    return !r.isError;
+    const start = performance.now();
+    const r = await callTool({ id: 'probe', name: 'canvas__render', args: '{"force_restart":false,"captureAfterMs":400}' });
+    return { success: !r.isError, elapsed: performance.now() - start };
   });
-  ok('canvas__render ran', rendered);
+  ok('canvas__render waits before capturing the live pane', rendered.success && rendered.elapsed >= 390, `${Math.round(rendered.elapsed)} ms`);
   await page.waitForTimeout(400);
   ok('canvas__render with force_restart:false keeps the live frame', (await paints()) === afterMarker, `${afterMarker} → ${await paints()}`);
 

@@ -10,7 +10,7 @@
      outside it, honours all:true inside the range, and never expands $& ;
    - render describes the job it hands the rasterizer: the document, the mime for
      its type (the stored type by default, auto/svg/html overriding), a pane-sized
-     box when no size is given, settleMs and dimensions clamped into the sane
+     box when no size is given, captureAfterMs and dimensions clamped into the sane
      range, force_restart by default and off on request;
    - pin_version lists what is pinned, restore_version refuses an unknown id and
      lists the pins, and checking one out puts the copy back.
@@ -130,11 +130,11 @@ try {
   ok('render hands the rasterizer the document',
     !!rn.render && rn.render.content === 'hello <b>WORLD</b>' && rn.render.mime === 'text/html' && rn.render.width === 800, brief(rn.render));
   ok('render restarts the pane by default', rn.render.force_restart === true);
-  ok('settleMs is clamped at the ceiling', (await call('render', { settleMs: 999999 })).render.settleMs === 60000);
-  ok('a long settleMs inside the ceiling passes', (await call('render', { settleMs: 10000 })).render.settleMs === 10000);
-  ok('an in-range settleMs passes', (await call('render', { settleMs: 400 })).render.settleMs === 400);
-  ok('settleMs is clamped below zero', (await call('render', { settleMs: -50 })).render.settleMs === 0);
-  ok('settleMs defaults to 1200', (await call('render', {})).render.settleMs === 1200);
+  ok('captureAfterMs is clamped at the ceiling', (await call('render', { captureAfterMs: 999999 })).render.captureAfterMs === 60000);
+  ok('the old settleMs argument still works', (await call('render', { settleMs: 10000 })).render.captureAfterMs === 10000);
+  ok('captureAfterMs takes precedence over settleMs', (await call('render', { captureAfterMs: 0, settleMs: 400 })).render.captureAfterMs === 0);
+  ok('captureAfterMs is clamped below zero', (await call('render', { captureAfterMs: -50 })).render.captureAfterMs === 0);
+  ok('captureAfterMs defaults to 1200', (await call('render', {})).render.captureAfterMs === 1200);
   ok('width is clamped at the ceiling', (await call('render', { width: 99999 })).render.width === 4096);
   ok('width is clamped at the floor', (await call('render', { width: 10 })).render.width === 64);
   ok('force_restart:false passes through', (await call('render', { force_restart: false })).render.force_restart === false);

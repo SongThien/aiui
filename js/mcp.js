@@ -264,9 +264,9 @@ async function attachCanvasShot(out, render, sid, label, signal) {
 }
 /* Rasterize HTML/SVG in the browser engine — zero dependencies.
    SVG passes through (namespace ensured). Any other markup first runs once in a
-   throwaway sandboxed frame so the model sees the settled post-script DOM — games,
+   throwaway sandboxed frame so the model sees the DOM at capture time — games,
    D3, anything drawing into <canvas> — and that snapshot is then wrapped in an SVG
-   foreignObject. A page script that throws, or a document that never settles, is
+   foreignObject. A page script that throws, or a frame that never answers, is
    reported to the model as a failed render instead of answered with a blank image. */
 
 /* Injected first into every canvas document — the pane's live frame and the
@@ -327,7 +327,7 @@ function consoleCaptureBootstrap() {
 
 // Injected into the throwaway frame. Must be self-contained: it is serialized with
 // toString() and runs inside that document, not in this module's scope.
-function snapshotBootstrap(settleMs) {
+function snapshotBootstrap(captureAfterMs) {
   let sent = false, scriptError = '';
   const post = (msg) => { if (sent) return; sent = true; parent.postMessage({ aiuiSnapshot: 1, ...msg }, '*'); };
   // Don't abort on a script error: just record it. freeze() still returns the half-built
@@ -363,7 +363,7 @@ function snapshotBootstrap(settleMs) {
       post({ error: 'The capture frame has a zero-sized viewport. Retry canvas__render when the browser tab is visible.' });
       return;
     }
-    // Freeze CSS animations/transitions at the frame the settle wait landed on:
+    // Freeze CSS animations/transitions at capture time:
     // the snapshot restarts stylesheets from t=0, which would otherwise capture
     // the un-animated start state. commitStyles bakes the current progress into
     // inline styles; the kill-style keeps later restarts from replaying them.
@@ -414,13 +414,18 @@ function snapshotBootstrap(settleMs) {
     });
   }
   if (window.__aiuiAfterLoad) {
-    window.__aiuiAfterLoad.then(() => setTimeout(freeze, settleMs), error => {
+    window.__aiuiAfterLoad.then(() => setTimeout(freeze, captureAfterMs), error => {
       post({ error: 'The after_load script failed: ' + String(error?.message || error) });
     });
-  } else if (document.readyState === 'complete') setTimeout(freeze, settleMs);
+  } else if (document.readyState === 'complete') setTimeout(freeze, captureAfterMs);
   else {
-    addEventListener('load', () => setTimeout(freeze, settleMs));
-    setTimeout(freeze, settleMs + 3000);    // a hung subresource shouldn't block the capture
+    const start = () => {
+      clearTimeout(timer);
+      removeEventListener('load', start);
+      setTimeout(freeze, captureAfterMs);
+    };
+    const timer = setTimeout(start, 3000);
+    addEventListener('load', start, { once: true });
   }
 }
 
@@ -504,14 +509,14 @@ function liveCaptureBootstrap() {
   });
 }
 
-function snapshotDocument({ content, doc = '', width, height, settleMs, afterLoad, signal }) {
+function snapshotDocument({ content, doc = '', width, height, captureAfterMs, afterLoad, signal }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
     const frame = document.createElement('iframe');
     frame.setAttribute('sandbox', 'allow-scripts');   // opaque origin: no /api, no storage, no reach into this page
     // `doc` is a finished document (a canvas render with its injection already
     // in it); otherwise the plain document for this content.
-    const source = doc || canvasDocument(content, `<script>(${snapshotBootstrap.toString()})(${settleMs});</script>`);
+    const source = doc || canvasDocument(content, `<script>(${snapshotBootstrap.toString()})(${captureAfterMs});</script>`);
     // Keep the frame in the viewport and eligible for compositing. Fully
     // invisible frames can skip animation and WebGL frame production.
     frame.style.cssText = `position:fixed;left:0;top:0;width:${width}px;height:${height}px;border:0;margin:0;opacity:.001;pointer-events:none`;
@@ -527,12 +532,12 @@ function snapshotDocument({ content, doc = '', width, height, settleMs, afterLoa
       if (ev.data.error) reject(new Error(ev.data.error));
       else resolve({ html: ev.data.html, bitmaps: ev.data.bitmaps || [], logs: ev.data.logs || { entries: [], total: 0 } });
     }
-    const timeoutMs = settleMs + (afterLoad ? 14000 : 4000);
+    const timeoutMs = captureAfterMs + (afterLoad ? 14000 : 4000);
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       finish();
-      reject(new Error(afterLoad ? `window load, the after_load script, or capture did not finish within ${timeoutMs}ms` : `the document did not settle within ${timeoutMs}ms`));
+      reject(new Error(afterLoad ? `window load, the after_load script, or capture did not finish within ${timeoutMs}ms` : `the canvas did not return a snapshot within ${timeoutMs}ms`));
     }, timeoutMs);
     addEventListener('message', onMessage);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -558,10 +563,10 @@ const foreignSvg = (html, width, height) =>
   `<div xmlns="http://www.w3.org/1999/xhtml" style="width:${width}px;height:${height}px;background:#fff;overflow:hidden">${html}</div>` +
   `</foreignObject></svg>`;
 
-/* Turn a document into the settled markup a raster can be built from — the static
+/* Turn a document into the markup a raster can be built from — the static
    SVG source untouched, anything that can move or draw first run in the throwaway
    frame at the requested size. */
-async function snapshotSvg({ content, doc = '', type = 'html', mime, width = 1024, height = 768, settleMs = 1200, forceRun = false, afterLoad, signal }) {
+async function snapshotSvg({ content, doc = '', type = 'html', mime, width = 1024, height = 768, captureAfterMs = 1200, forceRun = false, afterLoad, signal }) {
   // A stored aiui-media:// reference cannot be fetched from here either — the
   // throwaway frame is opaque-origin — so the bytes travel with the document.
   content = await resolveMediaRefs(content);
@@ -581,12 +586,12 @@ async function snapshotSvg({ content, doc = '', type = 'html', mime, width = 102
     if (!/xmlns=/.test(svg)) svg = svg.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
     return { svg, bitmaps: [], needsRun: false, logs: { entries: [], total: 0 } };   // a static document runs no scripts, so has no console
   }
-  // Static markup doesn't need the settle wait; anything that can move or draw does.
+  // Skip the capture delay for static markup.
   // A <style> tag alone isn't motion — only one carrying keyframes/animation/transition
   // rules is — otherwise every styled document would pay the wait for nothing.
   const moves = /@keyframes\b|\b(?:animation|transition)(?:-[a-z-]+)?\s*:/i;
   const live = !!doc || /<(script|canvas|video|audio|embed|iframe|animate|set)\b/i.test(content) || moves.test(content);
-  const snap = await snapshotDocument({ content, doc, width, height, settleMs: live ? settleMs : 0, afterLoad, signal });
+  const snap = await snapshotDocument({ content, doc, width, height, captureAfterMs: live ? captureAfterMs : 0, afterLoad, signal });
   return { svg: foreignSvg(snap.html, width, height), bitmaps: snap.bitmaps, needsRun: true, logs: snap.logs };
 }
 

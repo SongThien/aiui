@@ -41,13 +41,13 @@ export function canvasToolDefs() {
           width: { type: 'number', description: 'Viewport width in px. Default: the width of the user\'s canvas pane (1024 if that pane is closed)' },
           height: { type: 'number', description: 'Viewport height in px. Default: the height of the user\'s canvas pane (768 if that pane is closed)' },
           force_restart: { type: 'boolean', description: 'true (default): run the document from the start. A PNG also rebuilds the pane. false: capture the running pane when it is showing this canvas, or fall back to a fresh run.' },
-          settleMs: { type: 'number', description: 'Milliseconds to let the page run before capturing (default 1200, clamped to 0-60000). Raise it for animations or games that take longer to reach the state you want to check — CSS animations and transitions are frozen at the frame the wait lands on.' },
-          durationMs: { type: 'number', description: 'Record a silent video for this many milliseconds after the settle delay. Accepts positive durations, clamped to 250–60000. Omit to take a PNG.' },
+          captureAfterMs: { type: 'number', description: 'Fixed delay in milliseconds before taking a PNG or starting a video (default 1200, range 0–60000). Counts from page load or from the request when capturing the live pane. A fresh page that is still loading after 3 seconds starts the timer then. Animations and games can keep running throughout the delay. Static PNGs may be captured immediately.' },
+          durationMs: { type: 'number', description: 'Record a silent video for this many milliseconds after captureAfterMs. Accepts positive durations, clamped to 250–60000. Omit to take a PNG.' },
           fps: { type: 'number', description: 'Target frames per second when recording a video. Defaults to 10, clamped to 4–20.' },
           type: { type: 'string', description: 'Override how the document is interpreted (default: its stored canvas type). "auto" treats an <svg> root as SVG, anything else as HTML; explicit "svg"/"html" fix wrong auto-detection. Rarely needed — the render repairs and retries malformed SVG itself.' },
           vars: { type: 'object', description: 'Values for this render only: the document reads them as `window.canvasVars` (also `canvasArgs`, and each key as a bare global), JSON keys to any value. The stored document is never touched — render the same HTML template with different data, the way a React/Vue/Svelte example is driven. The pane previews the page that ran; nothing is written.' },
           script: { type: 'string', description: 'JavaScript for this render only. Runs before the document scripts by default. Set scriptTiming to after_load to interact with the page, e.g. document.getElementById("btop").click(). Max 64 KB.' },
-          scriptTiming: { type: 'string', enum: ['before_load', 'after_load'], description: 'Defaults to before_load (global scope). after_load runs after window load and waits for top-level await in the injected script before starting settleMs. For asynchronously initialized controls, await readiness before clicking. The capture allows up to 10 extra seconds for the script. vars are always available before load.' },
+          scriptTiming: { type: 'string', enum: ['before_load', 'after_load'], description: 'Defaults to before_load (global scope). after_load runs after window load and waits for top-level await in the injected script before starting captureAfterMs. For asynchronously initialized controls, await readiness before clicking. The capture allows up to 10 extra seconds for the script. vars are always available before load.' },
         },
       },
     },
@@ -76,11 +76,8 @@ export const isCanvasTool = (name) => String(name || '').startsWith('canvas__');
 const ok = (text) => ({ content: text });
 const err = (text) => ({ content: text, isError: true });
 
-/* Out-of-range values clamp to the nearest bound, not the default — a model asking
-   for settleMs 10000 meant "longer", not "back to 1200". */
 const clampNum = (v, lo, hi, d) => (v == null || v === '' || !Number.isFinite(Number(v)) ? d : Math.min(hi, Math.max(lo, Math.round(Number(v)))));
 const clampDim = (v, d) => clampNum(v, 64, 4096, d);
-const clampSettle = (v) => clampNum(v, 0, 60000, 1200);
 
 /* "45s", "3m", "2h", "9d" — the age a pin is quoted by. */
 const verAgo = (ts) => {
@@ -252,27 +249,27 @@ export async function canvasToolsCall(name, args, ctx = {}) {
         // that pane is closed.
         width: args.width == null ? null : clampDim(args.width, 1024),
         height: args.height == null ? null : clampDim(args.height, 768),
-        settleMs: clampSettle(args.settleMs),
+        captureAfterMs: clampNum(args.captureAfterMs ?? args.settleMs, 0, 60000, 1200),
         ...(durationMs ? { durationMs, fps: clampNum(args.fps, 4, 20, 10) } : {}),
         force_restart: args.force_restart !== false && !inject,
         inject,
       };
       const size = render.width ? `at ${render.width}×${render.height}px` : 'at the size of the user’s canvas pane';
       const how = inject
-        ? `fresh run with an injection, captured ${render.settleMs}ms after it settled; the user’s canvas pane previews this exact page (the injection is not in the stored document)`
+        ? `fresh run with an injection; the user’s canvas pane previews the injected page`
         : render.force_restart
-          ? `fresh run, captured ${render.settleMs}ms after it settled; the user’s canvas view was rebuilt to match`
-          : `a still of the user’s live canvas, not restarted (settled ${render.settleMs}ms ago at most)`;
+          ? `fresh run`
+          : `from the live pane when available, otherwise from a fresh run`;
       const keys = inject && inject.vars ? Object.keys(args.vars) : [];
       const inj = inject
         ? ` Injected for this render only${keys.length ? `: window.canvasVars = {${keys.join(', ')}}` : ''}${inject.script ? `${keys.length ? ' and' : ':'} a ${inject.script.length}-char script that ran ${inject.scriptTiming === 'after_load' ? 'after window load' : 'before the document’s own'}` : ''}.`
         : '';
       if (durationMs) {
-        return { content: 'Recorded the canvas for ' + durationMs + ' ms at a target of ' + render.fps + ' fps.' + inj, render };
+        return { content: `Recorded the canvas for ${durationMs} ms at a target of ${render.fps} fps after a ${render.captureAfterMs} ms delay.` + inj, render };
       }
       // The PNG itself is mcp.js's job: this browser has the render engine, and the
       // image part has to go through the media store like any other tool's picture.
-      return { content: `Rendered the canvas ${size}, ${how} — attached as an image part for visual review.${inj} Console output from the run, if the document printed anything, is appended after this text.`, render };
+      return { content: `Rendered the canvas ${size}, ${how} — attached as an image part for visual review. Requested capture delay: ${render.captureAfterMs} ms.${inj} Console output from the run, if the document printed anything, is appended after this text.`, render };
     }
     case 'list_versions': {
       const list = await canvasVerIndex(id);
