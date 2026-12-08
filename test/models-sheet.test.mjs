@@ -178,9 +178,11 @@ try {
   const sent = page.waitForRequest((request) => request.url().endsWith('/v1/chat/completions') && request.postDataJSON()?.stream);
   await page.locator('#input').press('Enter');
   ok('provider default is inherited upstream', !Object.hasOwn((await sent).postDataJSON(), 'reasoning_effort'));
-  const thinking = page.locator('.thinking .tlabel').first();
+  const thinking = page.locator('.thinking > summary').first();
   await thinking.waitFor({ state: 'attached' });
-  ok('the Thinking block shows the server-declared default', await thinking.textContent() === 'Thinking · Low (provider default)');
+  ok('Thinking keeps the server default in its tooltip and leaves the preview row clear',
+    await thinking.getAttribute('title') === 'Low (provider default)' &&
+    await thinking.getAttribute('aria-label') === 'Thinking' && await thinking.locator('.tlabel').count() === 0);
 
   errors.length ? ok('no page errors', false, errors.join(' | ')) : ok('no page errors', true);
 } finally {

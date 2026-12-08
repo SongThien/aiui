@@ -20,28 +20,88 @@ function files(root) {
     if (!validId(id)) throw fail(400, 'Invalid record id');
     return path.join(dir(group), id + '.json');
   };
+  const warned = new Set();
+
+  // Sync the actual bytes before publishing the new filename. A rename alone
+  // can leave a zero-filled file after power loss (notably on Windows).
+  function publish(target, bytes) {
+    const temporary = target + '.' + token() + '.tmp';
+    try {
+      const fd = fs.openSync(temporary, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, bytes);
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      fs.renameSync(temporary, target);
+      // Node cannot open directory handles for fsync on Windows.
+      if (process.platform !== 'win32') {
+        let directory;
+        try {
+          directory = fs.openSync(path.dirname(target), 'r');
+          fs.fsyncSync(directory);
+        } catch (err) {
+          if (!['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'EBADF'].includes(err.code)) throw err;
+        } finally { if (directory != null) fs.closeSync(directory); }
+      }
+    } finally { fs.rmSync(temporary, { force: true }); }
+  }
+
+  function load(target, group, id) {
+    let bytes;
+    try { bytes = fs.readFileSync(target); }
+    catch (err) { if (missing(err)) return null; throw err; }
+    try {
+      const value = JSON.parse(bytes.toString('utf8'));
+      if (group === 'chats' && (!value || typeof value.head !== 'string'
+        || value.value?.id !== id || !Array.isArray(value.value.messages))) return { corrupt: true };
+      if (group === 'sessions' && (!value || typeof value.username !== 'string'
+        || !Number.isFinite(value.expiresAt))) return { corrupt: true };
+      return { value, bytes };
+    } catch (err) {
+      if (err instanceof SyntaxError && ['chats', 'sessions'].includes(group)) return { corrupt: true };
+      throw err;
+    }
+  }
+
   return {
     get(group, id) {
-      try { return JSON.parse(fs.readFileSync(file(group, id), 'utf8')); }
-      catch (err) { if (missing(err)) return null; throw err; }
+      const target = file(group, id);
+      const saved = load(target, group, id);
+      if (!saved?.corrupt) return saved?.value ?? null;
+      const previous = group === 'chats' ? load(target + '.bak', group, id) : null;
+      if (!warned.has(target)) {
+        warned.add(target);
+        console.warn(previous && !previous.corrupt
+          ? 'A damaged chat was read from its last good backup.'
+          : 'Skipped a damaged workspace ' + group + ' record; its original file was left in place.');
+      }
+      return previous?.value ?? null;
     },
     put(group, id, data) {
       const target = file(group, id);
+      const bytes = JSON.stringify(data);
       fs.mkdirSync(dir(group), { recursive: true, mode: 0o700 });
-      const temporary = target + '.' + token() + '.tmp';
-      try {
-        fs.writeFileSync(temporary, JSON.stringify(data), { mode: 0o600 });
-        fs.renameSync(temporary, target);
-      } finally { fs.rmSync(temporary, { force: true }); }
+      if (group === 'chats') {
+        const previous = load(target, group, id);
+        if (previous && !previous.corrupt) publish(target + '.bak', previous.bytes);
+      }
+      publish(target, bytes);
+      warned.delete(target);
       return data;
     },
-    delete(group, id) { fs.rmSync(file(group, id), { force: true }); },
+    delete(group, id) {
+      const target = file(group, id);
+      if (group === 'chats') fs.rmSync(target + '.bak', { force: true });
+      fs.rmSync(target, { force: true });
+      warned.delete(target);
+    },
     ids(group) {
-      try { return fs.readdirSync(dir(group)).filter((name) => name.endsWith('.json')).map((name) => name.slice(0, -5)); }
+      try { return fs.readdirSync(dir(group)).filter((name) => name.endsWith('.json')).map((name) => name.slice(0, -5)).filter(validId); }
       catch (err) { if (missing(err)) return []; throw err; }
     },
   };
 }
+
 
 function createWorkspace(dataDir) {
   const local = process.env.AIUI_LEGACY_LOCAL === '1';
@@ -51,8 +111,8 @@ function createWorkspace(dataDir) {
   const username = process.env.AIUI_USERNAME || 'admin';
   const attempts = new Map();
   const sessionMs = 48 * 60 * 60 * 1000;
-  const sessions = new Map((local ? [] : store.ids('sessions')).map((id) => [id, store.get('sessions', id)]));
-  const index = new Map(store.ids('chats').map((id) => [id, store.get('chats', id)?.head]));
+  const sessions = new Map((local ? [] : store.ids('sessions')).map((id) => [id, store.get('sessions', id)]).filter(([, record]) => record));
+  const index = new Map(store.ids('chats').map((id) => [id, store.get('chats', id)?.head]).filter(([, head]) => head));
   const changed = (group, id, value) => {
     const record = store.put(group, id, { head: token(), value: group === 'chats' ? withoutLegacyChatSettings(value) : value });
     if (group === 'chats') index.set(id, record.head);

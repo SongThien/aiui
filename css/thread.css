@@ -185,7 +185,6 @@ a[data-media] i[class^='ri-'] { font-size: 13px; vertical-align: -1px; opacity: 
 .thinking > summary::before { content: '▸'; color: var(--fg-faint); font-size: 12px; }
 .thinking[open] > summary::before { content: '▾'; }
 .thinking > summary .ticon { font-size: 13px; }
-.thinking > summary .tlabel { color: var(--fg); font-weight: 600; }
 /* Inline preview shown only while collapsed: first line of reasoning / tool input */
 .thinking > summary .tval, .tool-name .tval { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-family: var(--mono); color: var(--muted-fg); }
 details[open] > summary .tval { display: none; }
@@ -275,8 +274,7 @@ html.compact-steps .tools > summary::after, html.compact-steps .tool-item > summ
 }
 html.compact-steps .run[open] > summary::after, html.compact-steps .thinking[open] > summary::after,
 html.compact-steps .tools[open] > summary::after, html.compact-steps .tool-item[open] > summary::after { transform: rotate(90deg); }
-html.compact-steps .run > summary .tlabel, html.compact-steps .thinking > summary .tlabel,
-html.compact-steps .tools > summary .tlabel { color: var(--muted-fg); font-weight: 500; }
+html.compact-steps .run > summary .tlabel, html.compact-steps .tools > summary .tlabel { color: var(--muted-fg); font-weight: 500; }
 html.compact-steps .run > summary .ticon, html.compact-steps .thinking > summary .ticon,
 html.compact-steps .tools > summary .ticon { font-size: 12px; opacity: .8; }
 html.compact-steps .thinking > summary .tval, html.compact-steps .tool-name .tval { font-size: 11.5px; opacity: .75; }

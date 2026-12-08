@@ -37,15 +37,47 @@
 .bar-btn.rec { color: var(--danger); background: oklch(70.4% .191 22.216 / .12); }
 
 .agent-picker {
-  display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 150px;
-  color: var(--muted-fg); padding-left: 8px; border: 1px solid var(--line); border-radius: var(--radius);
+  position: relative; display: flex; align-items: center; min-width: 0; max-width: 160px;
+  color: var(--muted-fg);
 }
 .agent-picker select {
-  min-width: 0; width: 100%; height: 32px; padding: 0 4px 0 0;
-  border: 0; background: transparent; color: inherit; font: inherit; font-size: 13px; text-overflow: ellipsis;
+  appearance: none; min-width: 0; width: 100%; height: 34px; padding: 0 25px 0 29px;
+  border: 1px solid var(--line); border-radius: var(--radius); background: transparent;
+  color: inherit; font: inherit; font-size: 13px; overflow: hidden; text-overflow: ellipsis;
+  cursor: pointer;
 }
-.agent-picker option { background: var(--card); color: var(--fg); }
-.agent-picker:has(select:focus-visible) { outline: 2px solid var(--fg); outline-offset: 1px; }
+.agent-picker > i { position: absolute; pointer-events: none; font-size: 16px; }
+.agent-picker > .ri-robot-2-line { left: 8px; }
+.agent-picker > .ri-arrow-down-s-line { right: 7px; color: var(--fg-faint); }
+.agent-picker select:not(:disabled):is(:hover, :focus-visible) { background: var(--secondary); color: var(--fg); }
+.agent-picker:has(select:disabled) { opacity: .5; }
+.agent-picker select:disabled { cursor: default; }
+.agent-picker option { background: var(--popover); color: var(--fg); }
+
+@supports (appearance: base-select) and selector(::picker(select)) {
+  .agent-picker select, .agent-picker ::picker(select) { appearance: base-select; }
+  .agent-picker select { align-items: center; }
+  .agent-picker select::picker-icon { display: none; }
+  .agent-picker:has(select:open) { color: var(--fg); }
+  .agent-picker:has(select:open) select { background: var(--secondary); border-color: var(--line-strong); }
+  .agent-picker:has(select:open) > .ri-arrow-down-s-line { transform: rotate(180deg); }
+  .agent-picker ::picker(select) {
+    position-area: block-start span-inline-start;
+    position-try-fallbacks: flip-inline, flip-block, flip-inline flip-block;
+    min-inline-size: 180px; max-inline-size: min(280px, calc(100vw - 24px));
+    max-block-size: min(280px, 50dvh); overflow: auto;
+    margin-block: 6px; padding: 5px; border: 1px solid var(--line);
+    border-radius: var(--radius-lg); background: var(--popover); box-shadow: var(--shadow-lg);
+  }
+  .agent-picker option {
+    gap: 10px; min-height: 34px; padding: 6px 9px;
+    border-radius: var(--radius); background: transparent;
+    white-space: normal; overflow-wrap: anywhere;
+  }
+  .agent-picker option:checked { font-weight: 600; }
+  .agent-picker option:is(:hover, :focus-visible) { background: var(--secondary); outline-offset: -2px; }
+  .agent-picker option::checkmark { order: 1; margin-inline-start: auto; }
+}
 
 /* model pill */
 .model-pill {
@@ -67,6 +99,7 @@
 .model-pill-details > i { flex: none; font-size: 16px; color: var(--fg-faint); }
 
 /* send / stop */
+.composer-actions { display: flex; align-items: center; gap: 4px; }
 #btnSend, #btnBusySend, #btnStop { width: 36px; height: 36px; border-radius: var(--radius); display: grid; place-items: center; font-size: 19px; flex: 0 0 auto; }
 .composer-panel .send { background: var(--primary); color: var(--primary-fg); }
 .composer-panel .send:hover { background: oklch(92.2% 0 0 / .85); }

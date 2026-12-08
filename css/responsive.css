@@ -49,16 +49,11 @@
   #composer { padding: 0 10px calc(10px + env(safe-area-inset-bottom)); }
   .composer-panel { padding: 8px 10px 6px; border-radius: var(--radius-lg); }
   .composer-input textarea { max-height: 132px; padding: 6px 4px; }
-  /* Hold the bar to one row: the reasoning pill goes icon-only (the label
-     returns — class "set" from stampActiveProvider — when an effort is chosen),
-     and no wrapping, so the model pill shrinks with an ellipsis instead of
-     pushing Send onto a second row. */
+  /* On wider mobile screens, keep the toolbar on one row. */
   .composer-bar { flex-wrap: nowrap; }
   #reasonPill:not(.set) #reasonLabel { display: none; }
-  .model-pill { min-width: 0; }
-  .bar-btn, .model-pill { height: 38px; }
-  .agent-picker { padding-left: 5px; }
-  .agent-picker select { height: 36px; font-size: 16px; }
+  .agent-picker { max-width: 108px; }
+  .bar-btn, .model-pill, .agent-picker select { height: 38px; }
   #btnSend, #btnBusySend, #btnStop { width: 40px; height: 40px; }
   .composer-hint { font-size: 11px; padding: 6px 4px 0; }
   .composer-hint { gap: 6px; }
@@ -137,6 +132,27 @@
   body:has(#models:not(.hidden)) #toasts { z-index: 59; }
   .toast { width: 100%; max-width: none; }
   #notices { left: 12px; right: 12px; transform: none; width: auto; }
+}
+
+@media (max-width: 520px) {
+  .composer-bar {
+    display: grid;
+    grid-template-columns: repeat(3, max-content) minmax(0, 1fr) max-content;
+    grid-template-areas: "attach audio canvas agent reasoning" "model model model model actions";
+    row-gap: 6px;
+  }
+  .composer-bar > .grow { display: none; }
+  #btnAttach { grid-area: attach; }
+  #btnAudio { grid-area: audio; }
+  #btnCanvas { grid-area: canvas; }
+  #btnAttach, #btnAudio, #btnCanvas { width: 36px; justify-content: center; padding-inline: 0; }
+  .composer-bar .agent-picker { grid-area: agent; justify-self: end; width: 100%; max-width: 136px; }
+  .composer-bar .agent-picker select { padding-inline: 24px 19px; }
+  .composer-bar .agent-picker > .ri-robot-2-line { left: 5px; }
+  .composer-bar .agent-picker > .ri-arrow-down-s-line { right: 3px; }
+  #reasonPill { grid-area: reasoning; justify-self: end; padding-inline: 6px; }
+  #modelPill { grid-area: model; justify-self: end; max-width: 100%; }
+  .composer-actions { grid-area: actions; justify-self: end; }
 }
 
 /* Touch screens have no hover, so anything revealed on hover is just shown, and

@@ -90,16 +90,20 @@
             <button id="btnCanvas" class="bar-btn hidden" title="Show the canvas document"><i class="ri-layout-2-line"></i></button>
             <span class="grow"></span>
             <label class="agent-picker" title="Choose an agent for this chat">
-              <i class="ri-robot-2-line" aria-hidden="true"></i><select id="chatAgent" aria-label="Chat agent"></select>
+              <i class="ri-robot-2-line" aria-hidden="true"></i>
+              <select id="chatAgent" aria-label="Chat agent"></select>
+              <i class="ri-arrow-down-s-line" aria-hidden="true"></i>
             </label>
             <button id="reasonPill" class="bar-btn" title="Reasoning effort"><i class="ri-lightbulb-flash-line"></i><span id="reasonLabel">Default</span></button>
             <button id="modelPill" class="model-pill" title="Pick a model">
               <span class="model-caption"><span id="modelLabel">no model</span><span id="modelTags" class="model-tags hidden"></span></span>
               <span class="model-pill-details"><span id="modelCtxBadge" class="ctx-badge hidden"></span><i class="ri-arrow-down-s-line"></i></span>
             </button>
-            <button id="btnSend" class="round send" title="Send"><i class="ri-arrow-up-line"></i></button>
-            <button id="btnBusySend" class="round send hidden" type="button" aria-label="Send message while the model is working" aria-haspopup="menu" aria-expanded="false"><i class="ri-arrow-up-line" aria-hidden="true"></i></button>
-            <button id="btnStop" class="round stop hidden" title="Stop"><i class="ri-stop-circle-fill"></i></button>
+            <div class="composer-actions">
+              <button id="btnSend" class="round send" title="Send"><i class="ri-arrow-up-line"></i></button>
+              <button id="btnBusySend" class="round send hidden" type="button" aria-label="Send message while the model is working" aria-haspopup="menu" aria-expanded="false"><i class="ri-arrow-up-line" aria-hidden="true"></i></button>
+              <button id="btnStop" class="round stop hidden" title="Stop"><i class="ri-stop-circle-fill"></i></button>
+            </div>
           </div>
           <div id="busySendMenu" class="send-menu hidden" role="menu" aria-label="Send timing">
             <button type="button" role="menuitem" data-send-mode="steering">

@@ -2,6 +2,8 @@
 import { activeId, busy, capsOf, chat, chats, chatHistoryOffset, loadOlderChatTurns, deleteChat, isRemoteRunning, prov, requestPrefs, running, saveChats, serverLiveMessage, settings, switchChat } from './state.js';
 import { continueChat, deleteUserMessage, editMessage, regenerate, send } from './chat.js';
 import { compact, peek, peekAsync, scaleFactor } from './context.js';
+import { CPT } from './prompt-estimate.mjs';
+import { inputTokens, outputTokens, sumGenerationUsage } from './generation-stats.mjs';
 import { activeTools, mcpTools } from './mcp.js';
 import { submissionTool } from './submission.mjs';
 import { effortLabel } from './sampling-core.mjs';
@@ -1037,17 +1039,22 @@ function editUserMessage(id) {
 }
 
 /* Per-round / per-message token + time stats (llama-ui "show stats"). */
-function statsLine(u, ms) {
+function statsLine(u, ms, estimatedOutput = 0, liveRateMs) {
   const bits = [];
-  if (u) {
-    bits.push('in ' + fmtTok(u.prompt_tokens ?? u.prompt_eval_count ?? 0));
-    bits.push('out ' + fmtTok(u.completion_tokens ?? u.eval_count ?? 0));
+  const input = inputTokens(u);
+  const reportedOutput = outputTokens(u);
+  const output = (reportedOutput ?? 0) + estimatedOutput;
+  const approximate = estimatedOutput ? '≈' : '';
+  if (input != null) bits.push('in ' + fmtTok(input));
+  if (reportedOutput != null || output) bits.push('out ' + approximate + fmtTok(output));
+  if (ms > 0 || liveRateMs != null) bits.push((ms / 1000).toFixed(1) + 's elapsed');
+  const decodeRate = estimatedOutput ? undefined : u?.decode_rate;
+  const rateMs = liveRateMs ?? ms;
+  if (decodeRate > 0) {
+    bits.push((u.decode_ms / 1000).toFixed(1) + 's decode');
+    bits.push(decodeRate.toFixed(1) + ' tok/s');
   }
-  if (ms > 0) {
-    bits.push((ms / 1000).toFixed(1) + 's');
-    const ot = u ? (u.completion_tokens ?? u.eval_count ?? 0) : 0;
-    if (ot) bits.push((ot / (ms / 1000)).toFixed(1) + ' tok/s');
-  }
+  else if (output && rateMs > 0) bits.push('≈' + (output / (rateMs / 1000)).toFixed(1) + ' tok/s');
   return bits.join(' · ');
 }
 
@@ -1130,9 +1137,8 @@ function paintRounds(body, m, mode, whole) {
       block(work, 'context:' + i, label, () => contextLink(label, m.id, undefined, i), (marker) => setText(marker, label));
     }
     if (round.think?.trim()) {
-      const label = thinkingLabel(round.defaultReasoningEffort);
-      block(work, `think:${i}:${label}`, round.think, () => thinkingBox(''), (node) => {
-        setText(node.querySelector('.tlabel'), label);
+      const effort = round.defaultReasoningEffort || '';
+      block(work, `think:${i}:${effort}`, round.think, () => thinkingBox('', { effort }), (node) => {
         setText(node.querySelector('.tval'), firstLine(round.think));
         if (settings.thinkingMarkdown) paintInto(node.querySelector('.tmd'), md(round.think));
         else setText(node.querySelector('pre'), round.think);
@@ -1179,14 +1185,13 @@ function placeRoundNodes(parent, nodes, after = null) {
 }
 
 /* Collapsed reasoning block (reasoning_content / reasoning deltas). Never sent back to the provider. */
-const thinkingLabel = (effort) => typeof effort === 'string' && effort ? `Thinking · ${effortLabel(effort)} (provider default)` : 'Thinking';
-
-function thinkingBox(text) {
+function thinkingBox(text, { effort, live = false } = {}) {
   const box = document.createElement('details');
   box.className = 'thinking';
-  box.open = !!settings.expandTools;
-  const inner = settings.thinkingMarkdown ? `<div class="tmd">${md(text)}</div>` : `<pre>${esc(text)}</pre>`;
-  box.innerHTML = `<summary><span class="ticon"><i class="ri-lightbulb-line"></i></span><span class="tlabel">Thinking</span><span class="tval">${esc(firstLine(text))}</span></summary>${inner}`;
+  box.open = !live && !!settings.expandTools;
+  const title = typeof effort === 'string' && effort ? ` title="${esc(`${effortLabel(effort)} (provider default)`)}"` : '';
+  const inner = !live && settings.thinkingMarkdown ? `<div class="tmd">${md(text)}</div>` : `<pre>${esc(text)}</pre>`;
+  box.innerHTML = `<summary aria-label="Thinking"${title}><span class="ticon" aria-hidden="true"><i class="ri-lightbulb-line"></i></span><span class="tval">${esc(firstLine(text))}</span></summary>${inner}`;
   return box;
 }
 
@@ -1457,6 +1462,13 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
   }
   const body = node.querySelector('.msg-body');
   const box = $('thread');
+  const totalStats = body.querySelector('.msg-stats') || document.createElement('div');
+  totalStats.className = 'msg-stats';
+  let completedMs = continuing ? m.ms || 0 : 0;
+  let completedUsage = continuing ? m.usage : null;
+  let roundStarted = 0, roundChars = 0, firstOutputAt = 0, lastOutputAt = 0;
+  let roundStats = null;
+  const finishedStats = [];
 
   let seg = body.querySelector('.content');   // current text segment
   let segStart = 0;                           // index in m.content where this segment starts
@@ -1475,6 +1487,28 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
   typingEl.innerHTML = '<i></i><i></i><i></i>';
 
   const scroll = () => { if (activeId === chatId && node.isConnected) pinToBottom(box); };
+  const paintStats = () => {
+    const ms = roundStarted ? Date.now() - roundStarted : 0;
+    const usage = roundStarted ? m._usage : null;
+    const estimate = outputTokens(usage) == null ? Math.ceil(roundChars / CPT) : 0;
+    const liveRateMs = lastOutputAt - firstOutputAt;
+    if (settings.showStats) {
+      const totalUsage = sumGenerationUsage(completedUsage, usage);
+      const label = statsLine(totalUsage, completedMs + ms, estimate, (completedUsage?.decode_ms ?? completedMs) + liveRateMs);
+      if (totalStats.textContent !== 'total · ' + label) setText(totalStats, 'total · ' + label);
+      if (!totalStats.parentNode) body.appendChild(totalStats);
+    } else totalStats.remove();
+    for (const stat of finishedStats) stat.hidden = !settings.showTurnStats;
+    if (roundStats) {
+      roundStats.hidden = !settings.showTurnStats;
+      if (!roundStats.hidden) {
+        const label = statsLine(usage, ms, estimate, liveRateMs);
+        if (roundStats.textContent !== label) setText(roundStats, label);
+      }
+    }
+  };
+  const statsAnchor = () => roundStats?.parentNode === body ? roundStats : totalStats.parentNode === body ? totalStats : null;
+  const appendSegment = () => body.insertBefore(seg, statsAnchor());
   const paintThinking = () => {
     cancelAnimationFrame(thinkingFrame);
     thinkingFrame = 0;
@@ -1519,12 +1553,12 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
     // whatever already streamed takes its place inside the fold, in the order it
     // happened, so nothing jumps when the turn ends and the thread is rebuilt
     for (const el of [...body.children]) {
-      if (el === typingEl || el.classList.contains('msg-head') || el.classList.contains('files')) continue;
+      if (el === typingEl || el === roundStats || el === totalStats || el.classList.contains('msg-head') || el.classList.contains('files')) continue;
       if (el === seg && segOpen) continue; // the open answer segment stays below the fold
       runInner.appendChild(el);
     }
     if (seg && segOpen) body.insertBefore(runBox, seg);
-    else body.appendChild(runBox);
+    else body.insertBefore(runBox, statsAnchor());
     runTicker = setInterval(paintRun, 1000);
     paintRun();
     return runInner;
@@ -1544,7 +1578,6 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
     else { paint(); tuck(seg); } // the text it wrote joins the folded work
   };
   if (continuing) {
-    body.querySelector('.msg-stats')?.remove();
     runBox = body.querySelector(':scope > .run');
     if (runBox) {
       runInner = runBox.querySelector('.run-inner');
@@ -1558,13 +1591,43 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
     }
     seg = document.createElement('div');
     seg.className = 'content';
-    body.appendChild(seg);
+    appendSegment();
     segStart = m.content.length;
   }
+  const statsTicker = setInterval(paintStats, 250);
+  paintStats();
   paint();
 
   return {
     node,
+    startRoundStats(started) {
+      roundStarted = started;
+      roundChars = 0;
+      roundStats = document.createElement('div');
+      roundStats.className = 'turn-stats';
+      body.insertBefore(roundStats, totalStats.parentNode === body ? totalStats : null);
+      paintStats();
+      scroll();
+    },
+    addOutputChars(chars) {
+      if (!chars) return;
+      lastOutputAt = performance.now();
+      firstOutputAt ||= lastOutputAt;
+      roundChars += chars;
+    },
+    endRoundStats(usage, ms) {
+      if (!roundStats) return;
+      if (ms > 0 || usage) {
+        setText(roundStats, statsLine(usage, ms));
+        tuck(roundStats);
+        finishedStats.push(roundStats);
+        completedMs += ms;
+        completedUsage = sumGenerationUsage(completedUsage, usage);
+      } else roundStats.remove();
+      roundStats = null;
+      roundStarted = roundChars = firstOutputAt = lastOutputAt = 0;
+      paintStats();
+    },
     updateSummaryBadge(mode) {
       updateSummaryBadge(body.querySelector('.msg-head'), m, mode);
       if (!runInner) return;
@@ -1591,10 +1654,7 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
     think(th) {
       if (!th) return;
       if (!thinkBox) {
-        thinkBox = document.createElement('details');
-        thinkBox.className = 'thinking';
-        thinkBox.open = false; // collapsed by default; click to expand while it streams
-        thinkBox.innerHTML = `<summary><span class="ticon"><i class="ri-lightbulb-line"></i></span><span class="tlabel">${esc(thinkingLabel(defaultReasoningEffort))}</span><span class="tval"></span></summary><pre></pre>`;
+        thinkBox = thinkingBox('', { effort: defaultReasoningEffort, live: true });
         thinkText = document.createTextNode('');
         thinkBox.querySelector('pre').appendChild(thinkText);
         thinkVal = thinkBox.querySelector('.tval');
@@ -1615,13 +1675,14 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
       else if (seg) { segOpen = false; typing = false; typingEl.remove(); } // text still showing: it stays where it is
       seg = document.createElement('div');
       seg.className = 'content';
-      body.appendChild(seg);
+      appendSegment();
       segStart = m.content.length;
       typing = true;
       segOpen = true;
       paint();
     },
     finish() {
+      clearInterval(statsTicker);
       paintThinking();
       typing = false; paint();
       typingEl.remove();
@@ -1661,7 +1722,7 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
       if (seg) seg.remove();
       seg = document.createElement('div');
       seg.className = 'content';
-      body.appendChild(seg);
+      appendSegment();
       segStart = m.content.length;
       typing = true;
       segOpen = true;
@@ -1698,7 +1759,7 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
       // reorder the bubble
       seg = document.createElement('div');
       seg.className = 'content';
-      body.appendChild(seg);
+      appendSegment();
       segStart = m.content.length;
       typing = true;
       segOpen = true;

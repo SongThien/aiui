@@ -215,14 +215,43 @@ try {
       parseFloat(getComputedStyle(name).fontSize) === 15 && bounds.height <= 11 &&
       tags.childElementCount === 0 && tags.scrollWidth <= tags.clientWidth && detailsGap >= 0 && detailsGap <= 8;
   }));
-  await page.setViewportSize({ width: 390, height: 844 });
-  ok('the two-line model pill fits on the narrow composer toolbar', await page.locator('#modelPill').evaluate((pill) => {
-    const pillBounds = pill.getBoundingClientRect();
-    const bar = pill.closest('.composer-bar').getBoundingClientRect();
-    const send = document.getElementById('btnSend').getBoundingClientRect();
-    return pillBounds.right <= send.left && send.right <= bar.right + 1 &&
-      Math.abs(pillBounds.top - send.top) <= 2;
-  }));
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    ok(`mobile toolbar keeps Agent, Reasoning and the model usable at ${width}px`,
+      await page.locator('.composer-bar').evaluate((bar) => {
+        const controls = ['btnCanvas', 'reasonPill', 'btnSend', 'btnBusySend', 'btnStop'].map((id) => document.getElementById(id));
+        const [canvas, reason, send, busySend, stop] = controls;
+        const classes = controls.map((node) => node.className);
+        const reasonLabel = reason.querySelector('#reasonLabel');
+        const originalEffort = reasonLabel.textContent;
+        const agent = bar.querySelector('#chatAgent');
+        const option = agent.selectedOptions[0];
+        const originalAgent = option.textContent;
+        const rect = (node) => node.getBoundingClientRect();
+        try {
+          canvas.classList.remove('hidden');
+          reason.classList.add('set');
+          reasonLabel.textContent = 'Xhigh';
+          option.textContent = 'Assistant with a long profile name';
+          const pill = bar.querySelector('#modelPill');
+          const label = pill.querySelector('#modelLabel');
+          const agentFits = rect(canvas).right <= rect(agent).left && rect(agent).right <= rect(reason).left && rect(agent).width >= 60;
+          const fitsBeside = (button) => rect(pill).top >= rect(reason).bottom && label.clientWidth >= 80 &&
+            rect(pill).right <= rect(button).left && Math.abs(rect(pill).top - rect(button).top) <= 2 &&
+            rect(button).right <= rect(bar).right + 1;
+          const idleFits = fitsBeside(send);
+          send.classList.add('hidden');
+          busySend.classList.remove('hidden');
+          stop.classList.remove('hidden');
+          return agentFits && idleFits && fitsBeside(busySend) && rect(busySend).right <= rect(stop).left &&
+            rect(stop).right <= rect(bar).right + 1;
+        } finally {
+          controls.forEach((node, i) => { node.className = classes[i]; });
+          reasonLabel.textContent = originalEffort;
+          option.textContent = originalAgent;
+        }
+      }));
+  }
   await page.setViewportSize(viewport);
 
   // effort shows up in the row meta

@@ -36,8 +36,14 @@ const provider = http.createServer((req, res) => {
   const words = REPLY.split(' ');
   let i = 0;
   const t = setInterval(() => {
+    if (i === 0) sse(res, { choices: [{ delta: { reasoning_content: 'Planning the reply.' } }] });
     if (i < words.length) sse(res, { choices: [{ delta: { content: words[i++] + ' ' } }] });
-    else { clearInterval(t); sse(res, { choices: [{ delta: {}, finish_reason: 'stop' }] }); res.end('data: [DONE]\n\n'); }
+    else {
+      clearInterval(t);
+      sse(res, { choices: [{ delta: {}, finish_reason: 'stop' }], timings: { predicted_n: 80, predicted_ms: 500, predicted_per_second: 160 } });
+      sse(res, { choices: [], usage: { prompt_tokens: 123, completion_tokens: 77, total_tokens: 200 } });
+      res.end('data: [DONE]\n\n');
+    }
   }, 40);
   req.on('close', () => clearInterval(t));
 });
@@ -75,10 +81,17 @@ try {
   await page.goto(BASE + '/', { waitUntil: 'domcontentloaded' });
 
   /* ---------------- 1. a settings repaint must not detach the stream ------ */
+  await page.click('#openSettings');
+  await page.click('#settingsTabs button[data-tab="display"]');
+  await page.click('#showStats');
+  await page.click('#closeSettings');
   await page.fill('#input', 'hello');
   await page.click('#btnSend');
   await page.waitForSelector('.msg.assistant .typing', { timeout: 20000 });
+  const initialStats = await page.locator('.msg.assistant .msg-stats').textContent();
+  /\d+\.\d+s/.test(initialStats) ? ok('total stats are visible while the reply starts') : fail(`initial statistics: ${initialStats}`);
   await page.waitForFunction(() => (document.querySelector('.msg.assistant .content')?.textContent || '').length > 40, null, { timeout: 20000 });
+  await page.waitForFunction(() => document.querySelector('.msg.assistant .msg-stats')?.textContent.includes('out ≈'), null, { timeout: 2000 });
 
   const before = await page.evaluate(() => {
     const el = document.querySelector('.msg.assistant');
@@ -91,6 +104,7 @@ try {
   await page.click('#settingsTabs button[data-tab="display"]');
   await page.click('#showTurnStats');
   await page.click('#closeSettings');
+  await page.waitForSelector('.msg.assistant .msg-body:has(.run.live:not([open])) > .turn-stats', { timeout: 2000 });
 
   const after = await page.evaluate(() => {
     const el = document.querySelector('.msg.assistant');
@@ -115,6 +129,12 @@ try {
 
   // let the turn finish so the chat is stored before the second tab opens
   await page.waitForFunction(() => !document.querySelector('.btnStop:not(.hidden)') && !document.querySelector('.msg.assistant .typing'), null, { timeout: 30000 });
+  const finalStats = await page.locator('.msg.assistant .msg-stats').textContent();
+  /in 123 · out 77 · \d+\.\d+s elapsed · 0\.5s decode · 160\.0 tok\/s/.test(finalStats)
+    ? ok('finished stats use provider usage and decode speed from separate chunks')
+    : fail(`finished statistics: ${finalStats}`);
+  const finalRoundStats = await page.locator('.msg.assistant .turn-stats').textContent();
+  finalRoundStats.includes('160.0 tok/s') ? ok('round stats use provider decode speed') : fail(`round statistics: ${finalRoundStats}`);
   await sleep(400); // debounced saveChats lands
 
   /* ---------------- 2. the second tab mirrors the running turn ------------ */

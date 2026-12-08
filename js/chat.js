@@ -17,6 +17,7 @@ import { flushServerChats, hasToolApproval, refreshAgentSettings, saveToolApprov
 import { api, serverMode } from './server-api.js';
 import { allowSubmission, internalCall, internalPrefix, readSubmission, submissionReminder, submissionTool } from './submission.mjs';
 import { askOnce, calibrate, compact, ctxStats, isOverflow, prefetchChat, prepareMessages } from './context.js';
+import { readGenerationUsage, sumGenerationUsage } from './generation-stats.mjs';
 import { onSync, post, syncSupported } from './sync.js';
 
 const runs = new Map();
@@ -464,7 +465,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         if (recovery) a.rounds.at(-1).think = unsubmittedThinking;
         break;
       }
-      if (prefs.showStats || prefs.showTurnStats) body.stream_options = { include_usage: true };
+      if (settings.showStats || settings.showTurnStats) body.stream_options = { include_usage: true };
       if (recovery) allowSubmission(body);
       if (chat() === c) renderHints();
 
@@ -484,11 +485,17 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
             else body.tools = sampling.tools;
             const t0 = Date.now();
             if (submission) submission.draft = '';
-            toolCalls = await streamCompletion(body, a, view, signal, p, c.id, report, prefs.noReasoning, submission);
+            view.startRoundStats(t0);
+            try {
+              toolCalls = await streamCompletion(body, a, view, signal, p, c.id, report, prefs.noReasoning, submission);
+              rMs = Date.now() - t0;
+              rUsage = a._usage || null;
+            } finally {
+              delete a._usage;
+              view.endRoundStats(rUsage, rMs);
+            }
             a._liveCalls = submit ? toolCalls.filter(({ name }) => !internalCall(name)) : toolCalls; // progress from here carries the completed calls
             report(true);
-            rMs = Date.now() - t0;
-            rUsage = a._usage || null; delete a._usage;
             // real vs estimated prompt cost → keeps the meter and the compaction
             // thresholds honest (see calibrate() in context.js). We pass the raw
             // (unanchored) estimate so the server baseline tracks the same number.
@@ -718,14 +725,9 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       break;
     }
     // message-level totals for the stats line: sum of what each round reported
-    const us = a.rounds.map((r) => r.usage).filter(Boolean);
-    if (us.length) {
-      a.usage = {
-        prompt_tokens: us.reduce((s, u) => s + (u.prompt_tokens ?? u.prompt_eval_count ?? 0), 0),
-        completion_tokens: us.reduce((s, u) => s + (u.completion_tokens ?? u.eval_count ?? 0), 0),
-        total_tokens: us.reduce((s, u) => s + (u.total_tokens ?? (u.prompt_eval_count ?? 0) + (u.eval_count ?? 0)), 0),
-      };
-    } else delete a.usage;
+    const usage = a.rounds.map((r) => r.usage).reduce(sumGenerationUsage, null);
+    if (usage) a.usage = usage;
+    else delete a.usage;
     a.ms = a.rounds.reduce((s, r) => s + (r.ms || 0), 0);
     if (capped) {
       // the user declined to continue past the round limit: say why it ended
@@ -814,7 +816,7 @@ async function streamCompletion(body, msg, view, signal, p = prov(), session = n
     } else if ((res.headers.get('content-type') || '').includes('application/json')) {
       // provider (or proxy) ignored `stream` and answered with a single JSON body
       const j = await res.json();
-      if (j.usage) msg._usage = j.usage;
+      msg._usage = readGenerationUsage(msg._usage, j);
       const m = j.choices?.[0]?.message;
       const th = noReasoning ? '' : (m?.reasoning_content || m?.reasoning);
       if (th) { msg.thinking = (msg.thinking || '') + th; msg.thinkField = m.reasoning_content ? 'reasoning_content' : 'reasoning'; view.think(th); }
@@ -861,11 +863,15 @@ async function streamCompletion(body, msg, view, signal, p = prov(), session = n
    the phone locked appends to the answer exactly where the socket left off. */
 function makeChunkParser(msg, view, acc, live, bumpLive, session, noReasoning, submission) {
   return (chunk) => {
-    if (chunk.usage) msg._usage = chunk.usage; // final usage chunk (stream_options.include_usage)
+    if (chunk.usage || chunk.timings) msg._usage = readGenerationUsage(msg._usage, chunk);
     const choice = chunk.choices?.[0];
     if (!choice) return;
     const d = choice.delta || (choice.message ? { content: choice.message.content, reasoning_content: choice.message.reasoning_content, reasoning: choice.message.reasoning, tool_calls: choice.message.tool_calls } : null);
     if (!d) return;
+
+    const output = (d.content?.length || 0) + ((d.reasoning_content || d.reasoning)?.length || 0);
+    const toolOutput = (d.tool_calls || []).reduce((sum, tc) => sum + (tc.function?.name?.length || 0) + (tc.function?.arguments?.length || 0), 0);
+    view.addOutputChars(output + toolOutput);
 
     // reasoning traces: reasoning_content (DeepSeek R1, vLLM, Ollama think) / reasoning (OpenRouter)
     // which field it arrived in is remembered, so the round replays in the same one
