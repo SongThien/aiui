@@ -105,7 +105,7 @@ try {
     await route.fulfill({ contentType: 'text/event-stream', body: frame(prefix) + frame(suffix) + 'data: [DONE]\n\n' });
   });
   await page.goto(base, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => document.querySelector('#modelLabel').title === 'mock');
+  await page.waitForFunction(() => document.querySelector('#modelLabel').textContent === 'Mock');
   await page.locator('#openSettings').click();
   await page.locator('#settings [data-tab=general]').click();
   assert.equal(await page.locator('#compactMode').inputValue(), 'background');

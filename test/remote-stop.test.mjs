@@ -39,7 +39,7 @@ try {
   await owner.locator('#loginForm input[name=username]').fill('admin');
   await owner.locator('#loginForm input[name=password]').fill('remote-stop-test');
   await owner.locator('#loginForm button').click();
-  await owner.waitForFunction(() => document.querySelector('#modelLabel').title === 'mock');
+  await owner.waitForFunction(() => document.querySelector('#modelLabel').textContent === 'Mock');
   await owner.locator('#input').fill('Stop this');
   await owner.locator('#btnSend').click();
   await owner.getByText('Partial answer').waitFor();

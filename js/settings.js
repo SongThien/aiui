@@ -1,7 +1,7 @@
 /* settings.js — the settings sheet (eight categories, llama.cpp WebUI shape),
    the provider editor, the Models sheet, the composer model/reasoning popovers,
    the tools panel, and import/export. */
-import { trackNewChat, markChatReplacement, fullChatsForExport, DEFAULTS, EMPTY_PROVIDER, PRESETS, applyUiPrefs, capsOf, chat, chats, composerDraft, deleteAllChats, detectCaps, flushSettings, importSettings, isRemoteRunning, normalizeModels, prov, reasoningOf, running, saveChats, saveSettings, settings, tidyModelName, withoutLegacyChatSettings } from './state.js';
+import { trackNewChat, markChatReplacement, fullChatsForExport, DEFAULTS, EMPTY_PROVIDER, PRESETS, applyUiPrefs, capsOf, chat, chats, composerDraft, deleteAllChats, detectCaps, flushSettings, importSettings, isRemoteRunning, modelDisplay, normalizeModels, prov, reasoningOf, running, saveChats, saveSettings, settings, withoutLegacyChatSettings } from './state.js';
 import { normalizeSampling, SAMPLING_NUMS } from './sampling.js';
 import { effortLabel, modelReasoning } from './sampling-core.mjs';
 import { agentFor, toolRoundLimit } from './agents.mjs';
@@ -58,7 +58,7 @@ const NUM_FIELDS = ['contextWindow', 'compactAt', 'compactKeep', 'compactRounds'
   'maxTokens', ...SAMPLING_NUMS];
 const CHK_FIELDS = ['autoCompact', 'enterToSend', 'continueButton', 'notifySound', 'parallelTools',
   'showStats', 'showTurnStats', 'showThinking', 'expandTools', 'compactSteps', 'userMarkdown', 'thinkingMarkdown',
-  'fullCode', 'noAutoScroll', 'alwaysSidebar', 'rawModelNames', 'modelCaps', 'micButton',
+  'fullCode', 'noAutoScroll', 'alwaysSidebar', 'modelCaps', 'micButton',
   'backend_sampling', 'autoSamplers', 'noReasoning', 'dropReasoning', 'canvasNet', 'sendOriginalVideo'];
 import { compactMode } from './submission.mjs';
 
@@ -423,9 +423,11 @@ function stampActiveProvider() {
   const p = prov();
   $('providerName').textContent = p ? (p.name || PRESETS[p.preset]?.label || 'Custom') : 'No provider';
   $('providerDot').classList.toggle('on', !!apiBase());
-  const t = p?.model ? (settings.rawModelNames ? { name: p.model, quant: '' } : tidyModelName(p.model)) : { name: 'no model', quant: '' };
-  $('modelLabel').textContent = t.name;
-  $('modelLabel').title = p?.model || 'no model selected';
+  const { name, tags } = p?.model ? modelDisplay(p.models.find((m) => m.id === p.model) || { id: p.model }) : { name: 'no model', tags: [] };
+  $('modelLabel').textContent = name;
+  $('modelTags').textContent = tags.join(' · ');
+  $('modelTags').classList.toggle('hidden', !tags.length);
+  $('modelPill').title = p?.model ? modelDisplayTitle(name, tags) : 'Pick a model';
   const w = p?.model ? capsOf(p).ctx : 0;
   const badge = $('modelCtxBadge');
   badge.textContent = w ? fmtTok(w) : '';
@@ -460,9 +462,10 @@ function renderCtxNote() {
   const p = prov();
   if (!p || !p.model) { el.textContent = ''; return; }
   const c = capsOf(p);
+  const { name } = modelDisplay(p.models.find((m) => m.id === p.model) || { id: p.model });
   el.textContent = c.ctx
-    ? `“${p.model}” looks like a ${fmtTok(c.ctx)}-token window (${CTX_SRC[c.ctxSrc] || c.ctxSrc}). Override it above, or per model on the Models sheet.`
-    : `No context window known for “${p.model}” — set one above or per model on the Models sheet.`;
+    ? `“${name}” looks like a ${fmtTok(c.ctx)}-token window (${CTX_SRC[c.ctxSrc] || c.ctxSrc}). Override it above, or per model on the Models sheet.`
+    : `No context window known for “${name}” — set one above or per model on the Models sheet.`;
 }
 
 /* ------------------------------- open/close ------------------------------- */
@@ -579,18 +582,32 @@ function renderProvMenu() {
     </button>`).join('');
 }
 
+function modelTagBadges(tags) {
+  return tags.map((tag) => `<span class="kind">${esc(tag)}</span>`).join('');
+}
+
+function modelDisplayTitle(name, tags) {
+  return [name, ...tags.map((tag) => tag.toUpperCase())].join(' · ');
+}
+
+function matchesModelSearch(model, query) {
+  return !query || model.id.toLowerCase().includes(query) || modelDisplay(model).name.toLowerCase().includes(query);
+}
+
 function modelRow(p, m, selected) {
   const c = capsOf(p, m.id);
-  const t = settings.rawModelNames ? { name: m.id, quant: '' } : tidyModelName(m.id);
+  const { name, tags } = modelDisplay(m);
   const chips = settings.modelCaps ? CAP_DEFS.filter((cap) => c[cap.key]).map((cap) => `<span class="cap-chip on" title="${cap.label}"><i class="${cap.icon}"></i></span>`).join('') : '';
   const pinned = isPinned(p.id, m.id);
   const { effort, defaultEffort } = modelReasoning({ ...p, model: m.id }, m.id === selected ? chat() || composerDraft(null) : {});
   const eff = effortLabel(effort || defaultEffort);
   const meta = [eff, c.ctx ? fmtTok(c.ctx) : ''].filter(Boolean).join(' · ');
-  return `<button class="pop-item one-line${m.id === selected ? ' active' : ''}" data-id="${esc(m.id)}" title="${esc(m.id)}">
-    <span class="pi-top">
-      <span class="name">${esc(t.name)}</span>${t.quant ? `<span class="kind">${esc(t.quant)}</span>` : ''}${chips}
-      <span class="grow"></span>
+  return `<button class="pop-item model-option${m.id === selected ? ' active' : ''}" data-id="${esc(m.id)}" title="${esc(modelDisplayTitle(name, tags))}">
+    <span class="model-caption">
+      <span class="name">${esc(name)}</span>
+      ${chips || tags.length ? `<span class="model-tags">${chips}${modelTagBadges(tags)}</span>` : ''}
+    </span>
+    <span class="pi-details">
       ${meta ? `<span class="pi-meta">${esc(meta)}</span>` : ''}
       <span class="pi-pin${pinned ? ' pinned' : ''}" data-pin="${esc(m.id)}" title="${pinned ? 'Unpin' : 'Pin to top'}"><i class="${pinned ? 'ri-pushpin-2-fill' : 'ri-pushpin-line'}"></i></span>
       <i class="ri-arrow-right-s-line pi-go"></i>
@@ -608,7 +625,7 @@ function renderModelPop() {
   const q = query.trim().toLowerCase();
   const all = p.model && !p.models.some((m) => m.id === p.model) ? [...p.models, { id: p.model }] : p.models;
   const pins = (settings.pinnedModels?.[p.id] || []).map((id) => all.find((m) => m.id === id)).filter(Boolean);
-  const f = (arr) => arr.filter((m) => !q || m.id.toLowerCase().includes(q));
+  const f = (arr) => arr.filter((m) => matchesModelSearch(m, q));
   const pinned = f(pins);
   const plain = f(all.filter((m) => !pins.includes(m)));
   const sec = (label, arr) => (label && arr.length ? `<div class="pop-sec">${label}</div>` : '') + arr.map((m) => modelRow(p, m, selected)).join('');
@@ -785,7 +802,7 @@ function renderModelsModal(id) {
   const minCtx = Number($('mdlCtx').value || 0);
   const all = p ? (p.models.length ? p.models : (p.model ? [{ id: p.model }] : [])) : [];
   const rows = all.filter((m) => {
-    if (q && !m.id.toLowerCase().includes(q)) return false;
+    if (!matchesModelSearch(m, q)) return false;
     if (!p) return false;
     const c = capsOf(p, m.id);
     if (wantCaps.some((k) => !c[k])) return false;
@@ -795,11 +812,14 @@ function renderModelsModal(id) {
   $('mdlList').innerHTML = rows.map((m) => {
     const c = capsOf(p, m.id);
     const e = p.models.find((x) => x.id === m.id);
-    const t = settings.rawModelNames ? { name: m.id, quant: '' } : tidyModelName(m.id);
+    const { name, tags } = modelDisplay(m);
     const active = p.id === current.id && m.id === current.model;
     const resetCaps = e?.manual ? '<button type="button" class="cap-chip" data-reset-caps aria-label="Reset capabilities to auto-detect" title="Reset capabilities to auto-detect"><i class="ri-refresh-line" aria-hidden="true"></i></button>' : '';
     return `<div class="mdl-row${active ? ' active' : ''}" data-id="${esc(m.id)}">
-      <span class="mdl-nm"><b title="${esc(m.id)}">${esc(t.name)}</b>${t.quant ? `<span class="kind">${esc(t.quant)}</span>` : ''}${CAP_DEFS.map((cap) => `<button class="cap-chip${c[cap.key] ? ' on' : ''}${e?.manual ? ' manual' : ''}" data-cap="${cap.key}" aria-label="${cap.label}" aria-pressed="${c[cap.key]}" title="${cap.label} — ${e?.manual ? 'manual override' : 'auto-detected'}"><i class="${cap.icon}" aria-hidden="true"></i></button>`).join('')}${resetCaps}</span>
+      <div class="mdl-nm">
+        <div class="mdl-name-line"><b title="${esc(name)}">${esc(name)}</b>${modelTagBadges(tags)}${CAP_DEFS.map((cap) => `<button class="cap-chip${c[cap.key] ? ' on' : ''}${e?.manual ? ' manual' : ''}" data-cap="${cap.key}" aria-label="${cap.label}" aria-pressed="${c[cap.key]}" title="${cap.label} — ${e?.manual ? 'manual override' : 'auto-detected'}"><i class="${cap.icon}" aria-hidden="true"></i></button>`).join('')}${resetCaps}</div>
+        <div class="mdl-raw-id">${esc(m.id)}</div>
+      </div>
       <input class="cap-ctx" type="number" min="512" step="512" data-ctx value="${e?.ctxManual ? e.ctx : ''}" placeholder="${c.ctx || '?'}" aria-label="Context window in tokens for ${esc(m.id)}" title="Context window in tokens — blank keeps the detected value (${c.ctx || 'unknown'}, ${CTX_SRC[c.ctxSrc] || c.ctxSrc})">
       <input class="cap-ctx" type="number" min="0" step="1" data-max-images value="${Number.isSafeInteger(e?.maxImages) && e.maxImages >= 0 ? e.maxImages : ''}" placeholder="${defaultImageLimit(p.baseUrl, m.id) || 'Any'}" aria-label="Maximum images per request for ${esc(m.id)}" title="Maximum images per request. Blank uses the default. 0 is unlimited.">
       <button type="button" class="ghost sm mdl-use"${active ? ' disabled' : ''} aria-label="${active ? 'Current model' : 'Use ' + esc(m.id)}">${active ? 'Current' : 'Use'}</button>
@@ -906,7 +926,7 @@ function chooseModel(pid, mid) {
   }
   stampActiveProvider(); renderModelPop(); renderHints(); renderTokenHint(); renderThread();
   $('models').classList.add('hidden');
-  toast(`Model set to ${settings.rawModelNames ? mid : tidyModelName(mid).name}.`);
+  toast(`Model set to ${$('modelPill').title}.`);
 }
 
 // Fetch /props + /models straight into a saved provider (the sheet's Fetch button).

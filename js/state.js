@@ -85,7 +85,6 @@ let settings = {
   fullCode: false,        // code blocks fill the thread height
   noAutoScroll: false,
   alwaysSidebar: false,   // off: desktop starts with the sidebar collapsed to the icon rail
-  rawModelNames: false,   // off: tidy the id and show quant/size badges
   modelCaps: true,        // capability chips in the model selector
   micButton: true,
   canvasEngine: 'live', // canvas pane preview engine: 'live' iframe or 'image' raster
@@ -313,12 +312,13 @@ function migrateProvider(s) {
    preset defaults. Nothing has to be ticked by hand. The context window uses
    the same chain (manual → /models metadata → provider /props → heuristics). */
 
-/* Keep only what metaCaps()/metaCtx() actually read. A fetched /models list can
+/* Keep model names and metadata the UI reads. A fetched /models list can
    carry hundreds of entries and OpenRouter-style metas drag pricing tables,
    descriptions and architecture blobs along — 465 of them ≈ 800 KB, which
    quietly eats the localStorage quota the chats need. One level deep, plus the
    nested `meta` llama.cpp reports. */
 const META_KEEP = new Set([
+  'name', 'display_name', 'displayName',
   'architecture', 'input_modalities', 'modalities', 'supported_parameters', 'supportedParameters', 'capabilities',
   'vision', 'audio', 'video', 'tools', 'supports_vision', 'supports_audio', 'supports_video', 'supports_tools',
   'n_ctx', 'context_length', 'context_window', 'max_context_length', 'max_model_len',
@@ -1090,17 +1090,29 @@ function paintBusy() {
 
 function refreshComposerSendState() { paintBusy(); }
 
-/* Human-friendly model label: strips the path, the .gguf tail and a trailing
-   quant so the pill/modal reads "Qwen2.5 Coder 7B" with an "Instruct Q4_K_M"
-   sub-line instead of a 90-character file name. */
+/* Keep model ID namespaces visible and use the basename for absolute paths. */
 function tidyModelName(id) {
-  if (!id) return { name: '', quant: '' };
-  let s = String(id).split('/').pop().replace(/\.gguf$/i, '');
-  const q = s.match(/(?:[-_ ])((?:i?q\d[a-z0-9_]*|bf16|f16)(?:[-_ ]?(?:gd|gg|b|k|s|m|l|x))?)$/i);
-  let quant = '';
-  if (q) { quant = q[1].replace(/[-_]/g, ' '); s = s.slice(0, q.index); }
+  if (!id) return { name: '', tags: [] };
+  const raw = String(id);
+  const path = /^(?:[a-z]:)?[\\/]/i.test(raw) ? raw.split(/[\\/]/).pop() : raw;
+  const slash = path.lastIndexOf('/');
+  const namespace = path.slice(0, slash + 1);
+  let s = path.slice(slash + 1).replace(/\.gguf$/i, '');
+  const colon = s.indexOf(':');
+  let tags = [];
+  if (colon !== -1) {
+    tags = s.slice(colon + 1).split('-').map((tag) => tag.replace(/_/g, ' ').trim()).filter(Boolean);
+    s = s.slice(0, colon);
+  }
   s = s.replace(/[-_]+/g, ' ').trim().replace(/^\w/, (c) => c.toUpperCase());
-  return { name: s || String(id), quant };
+  return { name: s ? namespace + s : raw, tags };
+}
+
+export function modelDisplay({ id, meta }) {
+  const { name, tags } = tidyModelName(id);
+  const serverName = [meta?.display_name, meta?.displayName, meta?.name]
+    .find((value) => typeof value === 'string' && value.trim() && value !== id);
+  return { name: serverName || name, tags };
 }
 
 /* ---------------------- turns running in other tabs ----------------------

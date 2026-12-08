@@ -59,7 +59,7 @@ try {
   });
   await page.goto(base, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(async () => (await import('/js/mcp.js')).mcpTools.some((t) => t.serverId === 'stub'));
-  await page.waitForFunction(() => document.querySelector('#modelLabel').title === 'mock');
+  await page.waitForFunction(() => document.querySelector('#modelLabel').textContent === 'Mock');
 
   const completion = (number) => until(() => completions[number - 1], `completion ${number}`);
   const finishTool = (index) => tools.get(index).fulfill({

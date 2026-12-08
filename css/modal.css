@@ -95,8 +95,8 @@
 .cap-chip:hover { border-color: var(--line-strong); color: var(--muted-fg); }
 .cap-chip.on { color: var(--fg); background: var(--secondary); border-color: var(--line-strong); }
 .cap-chip.manual { outline: 1px dashed var(--line-strong); outline-offset: 1px; }
-/* quant/size badge next to a tidied model name (models sheet + model popover) */
-.mdl-nm .kind, .pop-item .kind { font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--fg-faint); border: 1px solid var(--line); border-radius: 20px; padding: 1px 7px; flex: 0 0 auto; }
+/* Model tags in the Models sheet and model picker. */
+.mdl-nm .kind, .pop-item .kind { font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--fg-faint); border: 1px solid var(--line); border-radius: 20px; padding: 1px 7px; max-width: 100%; overflow-wrap: anywhere; }
 .cap-ctx { width: 84px; padding: 4px 7px; border-radius: 6px; border: 1px solid var(--line); background: var(--input); color: var(--fg); font-family: var(--mono); font-size: 12px; flex: 0 0 auto; }
 
 /* Tool groups (Settings → Tools) */
@@ -138,8 +138,10 @@
 .mdl-row { border-bottom: 1px solid var(--line); }
 .mdl-row.active { background: var(--secondary); }
 .mdl-row.active .mdl-nm b { color: var(--fg); }
-.mdl-nm { min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mdl-nm { min-width: 0; display: grid; gap: 3px; }
+.mdl-name-line { min-width: 0; display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; }
 .mdl-nm b { font-size: 13.5px; font-weight: 550; color: var(--muted-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.mdl-raw-id { min-width: 0; font-size: 11px; color: var(--muted-fg); overflow-wrap: anywhere; user-select: text; }
 .mdl-row .cap-ctx { width: 100%; cursor: text; }
 .mdl-row .mdl-use { font-size: 12px; padding: 4px 10px; }
 

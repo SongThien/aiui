@@ -231,7 +231,7 @@ async function pdfToAttachments(f) {
     }
 
     if (mode === 'image') {
-      if (!capsOf(prov()).vision) toast(`Heads up: ${prov().model || 'this model'} doesn't look vision-capable — the PDF pages will be sent but may be rejected.`, 'err');
+      if (!capsOf(prov()).vision) toast("This model doesn't appear to support vision. The PDF pages may be rejected.", 'err');
       const pages = Math.min(doc.numPages, MAX_PDF_PAGES);
       const out = [];
       for (let n = 1; n <= pages; n++) {
@@ -253,7 +253,7 @@ async function addFiles(fileList) {
   for (const f of fileList) {
     if (f.size > MAX_FILE) { notify(`${f.name} is over 20 MB — not attached.`, 'err', { id: 'attach', title: 'File too large' }); continue; }
     const kind = classify(f);
-    if (kind === 'image' && !capsOf(provider).vision) toast(`Heads up: ${provider.model || 'this model'} doesn't look vision-capable — the image will be sent but may be rejected.`, 'err');
+    if (kind === 'image' && !capsOf(provider).vision) toast("This model doesn't appear to support vision. The image may be rejected.", 'err');
 
     if (kind === 'pdf') {
       const conv = await pdfToAttachments(f).catch(() => null);
@@ -293,7 +293,7 @@ async function addFiles(fileList) {
       const fps = Math.max(0, Number(settings.videoFps) || 0);
       const caps = capsOf(provider);
       const native = nativeVideoEnabled(settings, caps);
-      if (!native && !caps.vision) toast(`${provider.model || 'This model'} needs Vision to see the video frames.`, 'err');
+      if (!native && !caps.vision) toast('This model needs Vision to see the video frames.', 'err');
       else if (!native && !fps) toast('Enable video frame sampling in Settings to let the model see the video.', 'err');
       const sampled = native ? { framesDeferred: true } : fps ? await sampledVideo(f, fps) : {};
       const dataUrl = await readFile(f);

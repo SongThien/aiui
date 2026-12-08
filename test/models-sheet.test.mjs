@@ -60,7 +60,7 @@ try {
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.route('**/proxy/http/**/v1/models', (route) => route.fulfill({
     json: { data: [
-      { id: 'mock-vision', architecture: { input_modalities: ['text', 'image', 'video'] },
+      { id: 'mock-vision', name: 'Studio Vision', architecture: { input_modalities: ['text', 'image', 'video'] },
         supported_reasoning_efforts: ['none', 'low', 'xhigh'], default_reasoning_effort: 'low' },
       { id: 'mock-mini', architecture: { modality: 'text->video' } },
     ] },
@@ -80,6 +80,16 @@ try {
   await page.click('#mdlFetch');
   await page.waitForFunction(() => document.querySelectorAll('#mdlList .mdl-row').length === 2, null, { timeout: 15000 });
   ok('fetch fills the empty provider (2 rows)', true);
+  ok('model rows show the server name above the raw ID, with an ID-based fallback', await page.locator(row('mock-vision')).evaluate((row) => {
+    const name = row.querySelector('.mdl-name-line b');
+    const id = row.querySelector('.mdl-raw-id');
+    return name.textContent === 'Studio Vision' && id.textContent === 'mock-vision' &&
+      id.getBoundingClientRect().top > name.getBoundingClientRect().top &&
+      parseFloat(getComputedStyle(id).fontSize) < parseFloat(getComputedStyle(name).fontSize);
+  }) && await page.locator(`${row('mock-mini')} .mdl-name-line b`).textContent() === 'Mock mini');
+  await page.fill('#mdlFilter', 'Studio');
+  ok('search matches the server name', await page.locator('#mdlList .mdl-row').count() === 1 && await page.locator(row('mock-vision')).count() === 1);
+  await page.fill('#mdlFilter', '');
   ok('native video chip checks input modalities, not output', await chipOn('mock-vision', 'video') === true && await chipOn('mock-mini', 'video') === false);
   const videoFilter = page.locator('#mdlFilters [data-cap="video"]');
   await videoFilter.click();
@@ -153,7 +163,7 @@ try {
   ok('clicking a model name leaves the sheet open', await page.locator('#models').isVisible());
   await page.click(`${row('mock-vision')} .mdl-use`);
   ok('Use selects the model and closes the sheet', await page.evaluate(() => document.getElementById('models').classList.contains('hidden')));
-  ok('Use set the draft model', await page.locator('#modelLabel').getAttribute('title') === 'mock-vision');
+  ok('Use set the draft model', await page.locator('#modelLabel').textContent() === 'Studio Vision');
 
   const effort = page.locator('#reasonLabel');
   const reasonOptions = page.locator('#reasonPop [data-eff]');

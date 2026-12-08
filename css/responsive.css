@@ -105,7 +105,7 @@
   #mdlCtx { min-width: 0; }
   .mdl-head, .mdl-row { grid-template-columns: minmax(0, 1fr) 70px 62px 64px; gap: 8px; padding: 9px 14px; }
   .mdl-row .mdl-use { padding-inline: 5px; }
-  .mdl-nm { gap: 4px; }
+  .mdl-name-line { gap: 4px; }
   .mdl-nm b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
   .mdl-nm .cap-chip { min-width: 26px; min-height: 28px; justify-content: center; }
   .mdl-list { min-height: 0; }

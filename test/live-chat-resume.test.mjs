@@ -82,7 +82,7 @@ try {
   await owner.locator('#loginForm input[name=username]').fill('admin');
   await owner.locator('#loginForm input[name=password]').fill('live-chat-test-password');
   await owner.locator('#loginForm button').click();
-  await owner.waitForFunction(() => document.querySelector('#modelLabel').title === 'mock');
+  await owner.waitForFunction(() => document.querySelector('#modelLabel').textContent === 'Mock');
   const cookies = (await session.cookies(origin)).map(({ name, value }) => name + '=' + value).join('; ');
   await rejectUpgrade({ Origin: 'https://other.example', Cookie: cookies }, 403);
   assert.equal((await session.request.get(origin + '/api/live-chats')).status(), 426);
@@ -90,7 +90,7 @@ try {
   const waiting = await session.newPage();
   await blockLiveSocket(waiting);
   await waiting.goto(origin);
-  await waiting.waitForFunction(() => document.querySelector('#modelLabel').title === 'mock');
+  await waiting.waitForFunction(() => document.querySelector('#modelLabel').textContent === 'Mock');
   await owner.bringToFront();
   await owner.locator('#input').fill('Keep this running.');
   await owner.locator('#btnSend').click();

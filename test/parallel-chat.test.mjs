@@ -120,7 +120,7 @@ try {
   await page.click('#mdlList .mdl-nm b');
   assert.equal(await page.locator('#models').isVisible(), true);
   await page.click('.sheet-head [data-close="models"]');
-  assert.equal(await page.locator('#modelLabel').getAttribute('title'), 'alpha-first');
+  assert.equal(await page.locator('#modelLabel').textContent(), 'Alpha first');
 
   await page.click('#newChat');
   assert.equal(await page.inputValue('#input'), '');
@@ -165,7 +165,7 @@ try {
   await page.click('#modelPill');
   assert.equal(await page.inputValue('#input'), 'Unsent A');
   assert.equal(await page.locator('#attachments').getByText('draft-a.txt').count(), 1);
-  assert.equal(await page.locator('#modelLabel').getAttribute('title'), 'alpha-first');
+  assert.equal(await page.locator('#modelLabel').textContent(), 'Alpha first');
   assert.equal(await page.locator('#reasonLabel').textContent(), 'High');
   await page.getByText('Streaming Chat A', { exact: true }).waitFor();
   await page.fill('#input', '');
@@ -222,7 +222,7 @@ try {
     });
   });
   await page.goto(aUrl, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => document.getElementById('modelLabel').title === 'alpha-first');
+  await page.waitForFunction(() => document.getElementById('modelLabel').textContent === 'Alpha first');
   assert.equal(await page.locator('#reasonLabel').textContent(), 'High');
   assert.equal(await page.getByText('Streaming Chat A', { exact: true }).count(), 1);
   await page.click('#openSettings');
@@ -257,7 +257,7 @@ try {
   await page.click('#openSidebar');
   await openChat('Chat B');
   assert.equal(await page.locator('#scrim').isVisible(), false);
-  await page.waitForFunction(() => document.getElementById('modelLabel').title === 'beta-first');
+  await page.waitForFunction(() => document.getElementById('modelLabel').textContent === 'Beta first');
   assert.deepEqual(errors, []);
   console.log('PASS  Concurrent streams, shared settings, per-chat model and reasoning, targeted Stop and Manage Models');
 } finally {

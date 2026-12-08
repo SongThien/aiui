@@ -93,7 +93,10 @@
               <i class="ri-robot-2-line" aria-hidden="true"></i><select id="chatAgent" aria-label="Chat agent"></select>
             </label>
             <button id="reasonPill" class="bar-btn" title="Reasoning effort"><i class="ri-lightbulb-flash-line"></i><span id="reasonLabel">Default</span></button>
-            <button id="modelPill" class="model-pill" title="Pick a model"><span id="modelLabel">no model</span><span id="modelCtxBadge" class="ctx-badge hidden"></span><i class="ri-arrow-down-s-line"></i></button>
+            <button id="modelPill" class="model-pill" title="Pick a model">
+              <span class="model-caption"><span id="modelLabel">no model</span><span id="modelTags" class="model-tags hidden"></span></span>
+              <span class="model-pill-details"><span id="modelCtxBadge" class="ctx-badge hidden"></span><i class="ri-arrow-down-s-line"></i></span>
+            </button>
             <button id="btnSend" class="round send" title="Send"><i class="ri-arrow-up-line"></i></button>
             <button id="btnBusySend" class="round send hidden" type="button" aria-label="Send message while the model is working" aria-haspopup="menu" aria-expanded="false"><i class="ri-arrow-up-line" aria-hidden="true"></i></button>
             <button id="btnStop" class="round stop hidden" title="Stop"><i class="ri-stop-circle-fill"></i></button>
@@ -359,7 +362,6 @@
             <label class="check"><input type="checkbox" id="fullCode"> Use full height code blocks</label>
             <label class="check"><input type="checkbox" id="noAutoScroll"> Disable automatic scroll</label>
             <label class="check"><input type="checkbox" id="alwaysSidebar"> Always show sidebar on desktop</label>
-            <label class="check"><input type="checkbox" id="rawModelNames"> Show raw model names <em>(off: tidy the id and show quant/size badges)</em></label>
             <label class="check"><input type="checkbox" id="modelCaps"> Show model capabilities in the selector</label>
             <label class="check"><input type="checkbox" id="micButton"> Show microphone button in the composer</label>
           </section>

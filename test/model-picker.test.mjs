@@ -1,7 +1,7 @@
 /* The composer model picker, in its editor-dropdown shape: a provider strip
    (active pill named, the rest icon-sized, "…" folding the overflow), models
-   pinned to the top under a "Pinned" label, single-line rows carrying effort +
-   context window on the right, search hidden behind the strip's magnifier, and
+   pinned to the top under a "Pinned" label, model names above capabilities and
+   tags with effort and context on the right, search behind the magnifier, and
    a context badge on the composer pill itself.
    Run: node test/model-picker.test.mjs */
 import { chromium } from 'playwright';
@@ -24,6 +24,8 @@ const ok = (name, cond, extra = '') => {
 };
 
 const withCtx = (id, ctx) => ({ id, ctx, ctxManual: true, manual: true, tools: true, src: 'manual' });
+const visionId = 'Strata/mock-vision:ista-gsq-rco-iq3_xxs';
+const visionLabel = 'Studio Vision';
 
 let mlog = '', slog = '';
 const mock = spawn(process.execPath, ['test/mock-provider.js'], { cwd: ROOT, env: { ...process.env, MOCK_PORT: String(MOCK) }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -53,7 +55,7 @@ try {
     body: JSON.stringify({
       active: 'p1',
       providers: [
-        { id: 'p1', name: 'mock', baseUrl: `http://localhost:${MOCK}/v1`, apiKey: 'k', useProxy: true, model: 'mock-mini', models: [withCtx('mock-mini', 131072), withCtx('mock-vision', 1000000)] },
+        { id: 'p1', name: 'mock', baseUrl: `http://localhost:${MOCK}/v1`, apiKey: 'k', useProxy: true, model: 'mock-mini', models: [withCtx('mock-mini', 131072), { ...withCtx(visionId, 1000000), meta: { display_name: 'Studio Vision' } }] },
         { id: 'p2', name: 'second', baseUrl: `http://localhost:${MOCK}/v1`, apiKey: 'k', useProxy: true, model: 'mock-mini', models: [withCtx('mock-mini', 8192)] },
       ],
     }),
@@ -89,21 +91,52 @@ try {
   ok('+ and magnifier present on the strip', await page.evaluate(() =>
     !!document.getElementById('popAddProv') && !!document.getElementById('popSearchBtn')));
 
-  // rows: single-line, ctx meta from the per-model window (1.3m → 131k, 1M → 1M)
+  // Context metadata comes from the per-model window.
   const names = await rowNames();
-  ok('both models listed', names.length === 2 && names.includes('Mock mini') && names.includes('Mock vision'), names.join(','));
+  ok('both models are listed with a server name or an ID-based fallback', names.length === 2 && names.includes('Mock mini') && names.includes(visionLabel), names.join(','));
+  const tags = await page.locator(`#modelPopList [data-id="${visionId}"] .kind`).allTextContents();
+  const visionTitle = 'Studio Vision · ISTA · GSQ · RCO · IQ3 XXS';
+  ok('each dash-separated suffix is a tag and underscores join words',
+    tags.join('|') === 'ista|gsq|rco|iq3 xxs', tags.join(', '));
+  ok('the picker tooltip shows the server name and tags',
+    await page.locator(`#modelPopList [data-id="${visionId}"]`).getAttribute('title') === visionTitle);
+  ok('a GGUF quant suffix without a tag separator stays in the model name', await page.evaluate(async () => {
+    const { tidyModelName } = await import('/js/state.js');
+    const { name, tags } = tidyModelName('E:\\models\\mock-vision-q4_k_m.gguf');
+    return name === 'Mock vision q4 k m' && tags.length === 0;
+  }));
   const metaOf = (name) => page.evaluate((n) => {
     const row = [...document.querySelectorAll('#modelPopList .pop-item')]
       .find((r) => r.querySelector('.name')?.textContent === n);
     return row?.querySelector('.pi-meta')?.textContent || '';
   }, name);
-  ok('row meta shows the context window', (await metaOf('Mock mini')) === '131k' && (await metaOf('Mock vision')) === '1M',
-    `${await metaOf('Mock mini')} / ${await metaOf('Mock vision')}`);
-  const oneLine = await page.evaluate(() => {
-    const row = document.querySelector('#modelPopList .pop-item');
-    return getComputedStyle(row).flexDirection === 'row';
+  ok('row meta shows the context window', (await metaOf('Mock mini')) === '131k' && (await metaOf(visionLabel)) === '1M',
+    `${await metaOf('Mock mini')} / ${await metaOf(visionLabel)}`);
+  const pickerRowLayout = () => page.locator(`#modelPopList [data-id="${visionId}"]`).evaluate((row) => {
+    const name = row.querySelector('.name');
+    const details = row.querySelector('.pi-details');
+    const badges = row.querySelector('.model-tags');
+    const firstTag = badges.querySelector('.kind');
+    const nameShare = name.offsetWidth / row.clientWidth;
+    const badgeTypes = [...badges.children].map((badge) => badge.classList.contains('cap-chip') ? 'cap' : 'tag');
+    return {
+      stacked: badges.getBoundingClientRect().top >= name.getBoundingClientRect().bottom,
+      nameHasRoom: nameShare >= 0.6 && nameShare <= 0.7,
+      nameLarger: parseFloat(getComputedStyle(name).fontSize) > 13.5,
+      smallTags: parseFloat(getComputedStyle(firstTag).fontSize) === 8.5,
+      capsBeforeTags: badgeTypes[0] === 'cap' && badgeTypes.lastIndexOf('cap') < badgeTypes.indexOf('tag'),
+      detailsFit: details.getBoundingClientRect().right <= row.getBoundingClientRect().right,
+    };
   });
-  ok('model rows render as a single line', oneLine);
+  const layout = await pickerRowLayout();
+  ok('picker gives the larger name two thirds of the row and puts caps before small tags below it',
+    Object.values(layout).every(Boolean), JSON.stringify(layout));
+  const pickerViewport = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const narrowLayout = await pickerRowLayout();
+  ok('picker keeps badges below the name and controls inside the row on a narrow viewport',
+    narrowLayout.stacked && narrowLayout.detailsFit);
+  await page.setViewportSize(pickerViewport);
 
   // ctx badge on the composer pill (active model = mock-mini)
   ok('composer pill carries the ctx badge', await page.evaluate(() =>
@@ -118,9 +151,11 @@ try {
     const w = document.getElementById('modelSearchWrap');
     return !w.classList.contains('hidden') && document.activeElement === document.getElementById('modelSearch');
   }));
-  await page.fill('#modelSearch', 'vision');
+  await page.fill('#modelSearch', 'Strata');
   const filtered = await rowNames();
-  ok('search filters the list', filtered.length === 1 && filtered[0] === 'Mock vision', filtered.join(','));
+  ok('search filters by namespace', filtered.length === 1 && filtered[0] === visionLabel, filtered.join(','));
+  await page.fill('#modelSearch', 'Studio');
+  ok('picker search matches the server name', (await rowNames()).join('|') === visionLabel);
   await page.getByRole('button', { name: 'Clear search', exact: true }).click();
   ok('clear restores the models and keeps focus in search', (await rowNames()).length === 2 && await page.evaluate(() =>
     document.activeElement === document.getElementById('modelSearch') && !document.activeElement.value));
@@ -135,35 +170,60 @@ try {
   ok('collapsing search clears the query', (await rowNames()).length === 2);
 
   // pinning: pushpin moves a model under the "Pinned" label, survives a reload
-  await page.evaluate(() => {
+  await page.evaluate((label) => {
     const row = [...document.querySelectorAll('#modelPopList .pop-item')]
-      .find((r) => r.querySelector('.name')?.textContent === 'Mock vision');
+      .find((r) => r.querySelector('.name')?.textContent === label);
     row.querySelector('.pi-pin').click();
-  });
-  ok('pinned section appears first', await page.evaluate(() => {
+  }, visionLabel);
+  ok('pinned section appears first', await page.evaluate((label) => {
     const sec = document.querySelector('#modelPopList .pop-sec');
     const first = document.querySelector('#modelPopList .pop-item .name');
-    return sec?.textContent === 'Pinned' && first?.textContent === 'Mock vision';
-  }));
+    return sec?.textContent === 'Pinned' && first?.textContent === label;
+  }, visionLabel));
   ok('pin icon flips to the filled pushpin', await page.evaluate(() =>
     !!document.querySelector('#modelPopList .pi-pin.pinned')));
   await page.reload({ waitUntil: 'domcontentloaded' });
   await openPop();
-  ok('pin survives a reload', (await rowNames())[0] === 'Mock vision');
+  ok('pin survives a reload', (await rowNames())[0] === visionLabel);
   await page.evaluate(() => document.querySelector('#modelPopList .pi-pin').click()); // unpin
   ok('unpin restores the plain order', await page.evaluate(() =>
     !document.querySelector('#modelPopList .pop-sec')));
 
   // picking a model stamps the pill and closes the popover
-  await page.evaluate(() => {
-    [...document.querySelectorAll('#modelPopList .pop-item')]
-      .find((r) => r.querySelector('.name')?.textContent === 'Mock vision')
-      .click();
-  });
-  ok('picking a model updates the pill + badge', await page.evaluate(() =>
-    document.getElementById('modelLabel').textContent === 'Mock vision' &&
+  if (await page.locator('#modelPop').isHidden()) await openPop();
+  await page.locator(`#modelPopList [data-id="${visionId}"]`).click();
+  ok('picking a model shows its server name and tags in the pill', await page.evaluate(({ label, title, tags }) =>
+    document.getElementById('modelLabel').textContent === label &&
+    document.getElementById('modelPill').title === title &&
+    document.getElementById('modelTags').textContent === tags.join(' · ') &&
     document.getElementById('modelCtxBadge').textContent === '1M' &&
-    document.getElementById('modelPop').classList.contains('hidden')));
+    document.getElementById('modelPop').classList.contains('hidden'), { label: visionLabel, title: visionTitle, tags }));
+
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 797, height: 893 });
+  ok('the composer fits tags on a compact text line with context close by', await page.locator('#modelPill').evaluate((pill) => {
+    const name = pill.querySelector('#modelLabel');
+    const tags = pill.querySelector('#modelTags');
+    const bounds = tags.getBoundingClientRect();
+    const text = document.createRange();
+    text.selectNodeContents(name);
+    const nameRight = text.getBoundingClientRect().right;
+    text.selectNodeContents(tags);
+    const contentRight = Math.max(nameRight, text.getBoundingClientRect().right);
+    const detailsGap = pill.querySelector('.model-pill-details').getBoundingClientRect().left - contentRight;
+    return bounds.top >= name.getBoundingClientRect().bottom && name.scrollWidth <= name.clientWidth &&
+      parseFloat(getComputedStyle(name).fontSize) === 15 && bounds.height <= 11 &&
+      tags.childElementCount === 0 && tags.scrollWidth <= tags.clientWidth && detailsGap >= 0 && detailsGap <= 8;
+  }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  ok('the two-line model pill fits on the narrow composer toolbar', await page.locator('#modelPill').evaluate((pill) => {
+    const pillBounds = pill.getBoundingClientRect();
+    const bar = pill.closest('.composer-bar').getBoundingClientRect();
+    const send = document.getElementById('btnSend').getBoundingClientRect();
+    return pillBounds.right <= send.left && send.right <= bar.right + 1 &&
+      Math.abs(pillBounds.top - send.top) <= 2;
+  }));
+  await page.setViewportSize(viewport);
 
   // effort shows up in the row meta
   await page.click('#reasonPill');
@@ -176,11 +236,11 @@ try {
     const { renderModelPop } = await import('/js/settings.js');
     renderModelPop();
   });
-  ok('row meta shows the reasoning effort', await page.evaluate(() => {
+  ok('row meta shows the reasoning effort', await page.evaluate((id) => {
     const row = [...document.querySelectorAll('#modelPopList .pop-item')]
-      .find((r) => r.querySelector('.name')?.textContent === 'Mock vision');
+      .find((r) => r.dataset.id === id);
     return row?.querySelector('.pi-meta')?.textContent === 'High · 1M';
-  }));
+  }, visionId));
 
   // switching providers from the strip re-renders the list — and must not
   // close the popover (the re-render detaches the clicked pill, which used to
@@ -189,11 +249,11 @@ try {
     const pill = document.querySelector('#popProvStrip .prov-pill:not(.active)');
     pill.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  ok('strip browses another provider without switching the chat model', await page.evaluate(() => {
+  ok('strip browses another provider without switching the chat model', await page.evaluate((label) => {
     const on = document.querySelector('#popProvStrip .prov-pill.active .pv-name');
     return on?.textContent === 'second' && !!document.querySelector('#modelPopList .pop-item') &&
-      document.getElementById('modelLabel').title === 'mock-vision';
-  }));
+      document.getElementById('modelLabel').textContent === label;
+  }, visionLabel));
   ok('picker stays open across a provider switch', await page.evaluate(() =>
     !document.getElementById('modelPop').classList.contains('hidden') &&
     !document.getElementById('popProvMenu').classList.contains('hidden') === false));
@@ -246,6 +306,11 @@ try {
     document.getElementById('popManageModels').click();
     return !document.getElementById('models').classList.contains('hidden');
   }));
+  const sheetRow = page.locator(`#mdlList [data-id="${visionId}"]`);
+  const sheetTags = await sheetRow.locator('.mdl-name-line .kind').allTextContents();
+  ok('Models sheet shows the server name and tags above the exact raw ID',
+    await sheetRow.locator('.mdl-name-line b').textContent() === 'Studio Vision' &&
+    sheetTags.join('|') === tags.join('|') && await sheetRow.locator('.mdl-raw-id').textContent() === visionId);
   await page.evaluate(() => { document.getElementById('models').classList.add('hidden'); document.getElementById('modelPill').click(); });
   ok('stack icon opens the Models sheet', await page.evaluate(() => {
     document.getElementById('popAllModels').click();

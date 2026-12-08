@@ -1859,8 +1859,8 @@ function renderHints() {
   el.innerHTML = bits.join('');
   if (!bits.length) el.innerHTML = '<span class="capability warn">No capabilities detected</span>';
   el.title = !caps.vision || !caps.audio
-    ? `Capabilities for ${p.model || 'this model'} can be overridden in Settings.`
-    : `Capabilities for ${p.model || 'this model'}.`;
+    ? 'Model capabilities can be overridden in Settings.'
+    : 'Model capabilities.';
   renderTokenHint();
   void busy;
 }

@@ -36,7 +36,7 @@ try {
   await page.locator('#loginForm input[name=username]').fill('admin');
   await page.locator('#loginForm input[name=password]').fill('stop-tool-test');
   await page.locator('#loginForm button').click();
-  await page.waitForFunction(() => document.querySelector('#modelLabel').title === 'mock');
+  await page.waitForFunction(() => document.querySelector('#modelLabel').textContent === 'Mock');
   await page.locator('#input').fill('Render a canvas');
   await page.locator('#btnSend').click();
   await page.locator('iframe[sandbox="allow-scripts"]').waitFor();

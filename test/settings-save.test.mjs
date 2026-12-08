@@ -163,13 +163,13 @@ try {
   assert.equal(new URL(page.url()).hash, changedChat);
   assert.equal(await page.inputValue('#systemPrompt'), 'Prompt shared across chats');
   assert.equal(await page.locator('#reasonLabel').textContent(), 'High');
-  assert.equal(await page.locator('#modelLabel').getAttribute('title'), otherProvider.model);
+  assert.equal(await page.locator('#modelLabel').textContent(), 'Other mock');
   await page.click('#closeSettings');
 
   await page.click('#sideToggle');
   await page.locator('#chatList').getByRole('button', { name: 'Previous chat', exact: true }).click();
   assert.equal(new URL(page.url()).hash, '#c=' + oldChat);
-  assert.equal(await page.locator('#modelLabel').getAttribute('title'), saveProvider.model);
+  assert.equal(await page.locator('#modelLabel').textContent(), 'Save mock');
   assert.equal(await page.locator('#reasonLabel').textContent(), 'Low');
   await page.click('#openSettings');
   assert.equal(await page.inputValue('#compactMode'), 'submit');
@@ -179,7 +179,7 @@ try {
   await page.click('#closeSettings');
 
   await page.click('#newChat');
-  assert.equal(await page.locator('#modelLabel').getAttribute('title'), saveProvider.model);
+  assert.equal(await page.locator('#modelLabel').textContent(), 'Save mock');
   assert.equal(await page.locator('#reasonLabel').textContent(), 'Default');
   await page.click('#openSettings');
   assert.equal(await page.inputValue('#compactMode'), 'submit');
