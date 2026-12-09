@@ -20,7 +20,7 @@ import { compactMode } from './submission.mjs';
 import { apiBase, headers, readSse } from './chat.js';
 import { dismiss, notify, toast } from './util.js';
 import { CPT, anchoredEstimate, armTokens, estimate, requestTokens } from './context-tokens.js';
-import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput, dropOldAttachments, turnStarts } from './context-history.js';
+import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput, turnStarts } from './context-history.js';
 
 export { KEEP_ROUNDS } from './compaction-policy.mjs';
 const KEEP_TOOL_TURNS = 2;
@@ -31,10 +31,6 @@ const KEEP_TOOL_TURNS = 2;
 const rawRounds = (c) => keptToolRounds(requestPrefs(c));
 
 const lastAssistant = (c) => c.messages.findLast((m) => m.role === 'assistant');
-
-export function hasFoldableActiveRounds(c) {
-  return !!planToolCompaction(lastAssistant(c), requestPrefs(c));
-}
 
 /* How much of the window remains after compaction (Settings → General, default
    24%). Old tool work is summarized first, then old user/assistant turns are
@@ -117,9 +113,8 @@ async function summaryRequest(c, p, a, from, upto, signal, { history = c, head }
   };
   let used = await measure(req);
   for (let i = 0; i < TOOL_CAPS.length && used > limit; i++) {
-    dropOldAttachments(req);
     capToolOutput(req, TOOL_CAPS[i]);
-    source.passes.push(['attachments'], ['tools', TOOL_CAPS[i]]);
+    source.passes.push(['tools', TOOL_CAPS[i]]);
     if (ANSWER_CAPS[i]) {
       capAnswers(req, ANSWER_CAPS[i]);
       source.passes.push(['answers', ANSWER_CAPS[i]]);
@@ -280,13 +275,13 @@ async function compactRounds(c, p, a, { allowAnswerOnly = false, generate = fals
   3. older completed turns use a cached note or answer-only replay;
   4. old user/assistant turns are omitted oldest-first until the request fits.
   The allowance is the smaller of the configured target and hard limit. */
-async function compactNow(c, p = prov(c), { tools = null, activeTurn = false, force = false, manual = false, signal, threshold } = {}) {
+async function compactNow(c, p = prov(c), { tools = null, activeTurn = false, force = false, manual = false, required = false, signal, threshold } = {}) {
   signal?.throwIfAborted();
   notify('Compacting the conversation…', 'wait', { id: 'compact-' + c.id, title: `Compacting ${c.title || 'chat'}` });
   const caps = capsOf(p);
   const b = budget(p, caps, c);
   if (!b.window) return false;
-  const target = Math.min(compactAllowance(b.window, c), threshold ?? b.limit);
+  const target = Math.min(compactAllowance(b.window, c), threshold ?? b.limit, required ? b.threshold : b.limit);
   const mode = compactMode(requestPrefs(c).compactMode);
   const foldRounds = mode === 'background' ? (message, opts) => compactRounds(c, p, message, opts) : (message, { keep, complete }) => {
     const rounds = message.rounds || [];
@@ -335,11 +330,14 @@ async function compactNow(c, p = prov(c), { tools = null, activeTurn = false, fo
 
   // An active tool turn has no completed answer yet. If it is itself over the
   // target, summarize its older rounds and leave the configured fresh rounds raw.
-  if (live && hasToolCalls(live) && !outOfTime() && (await body()) > target) {
-    if (mode === 'submit') {
+  if (live && hasToolCalls(live) && !outOfTime() && (await body()) >= target + (required ? 0 : 1)) {
+    if (mode === 'submit' || required) {
       // A hard limit can require folding the last raw round as well.
-      const plan = planToolCompaction(live, requestPrefs(c));
-      if (force || plan) {
+      const plan = planToolCompaction(live, requestPrefs(c), { required });
+      if (plan?.kind === 'strip') {
+        applyToolCompaction(live, plan);
+        changed = true;
+      } else if (force || plan) {
         const keep = force ? 0 : live.rounds.length - plan.upto;
         if (await compactRounds(c, p, live, { generate: true, keep, from: plan?.from, signal })) changed = true;
       }

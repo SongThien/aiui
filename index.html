@@ -292,7 +292,7 @@
               </label>
               <label class="field"><span>Compact at <em>(% of the window)</em></span><input id="compactAt" type="number" min="20" max="95" step="5"></label>
               <label class="field"><span>Compact keeps <em>(% of the window left raw: requests, answers, fresh tool output)</em></span><input id="compactKeep" type="number" min="5" max="60" step="1"></label>
-              <label class="field"><span>Fold keeps raw <em>(freshest tool rounds a fold leaves verbatim — 1 is just the newest tool result)</em></span><input id="compactRounds" type="number" min="1" max="12" step="1"></label>
+              <label class="field"><span>Fold keeps raw <em>(how many recent tool rounds to keep verbatim when context allows)</em></span><input id="compactRounds" type="number" min="1" max="12" step="1"></label>
               <label class="field"><span>Strip summary token limit <em>(for generated summaries)</em></span><input id="stripSummaryTokens" type="number" min="128" max="16384" step="1"></label>
             </div>
             <p id="ctxDetected" class="muted ctx-note"></p>

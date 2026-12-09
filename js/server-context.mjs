@@ -1,11 +1,10 @@
 import { internalCall } from './submission.mjs';
 import { inputTokens, sumGenerationUsage } from './generation-stats.mjs';
-import { ANSWER_CAPS, TOOL_CAPS, capAnswers, capToolOutput, dropOldAttachments } from './prompt-data.mjs';
-import { estimatePrompt, estimateFromCalibration, promptCalibration } from './prompt-estimate.mjs';
+import { ANSWER_CAPS, TOOL_CAPS, capAnswers, capToolOutput, roundsTranscript } from './prompt-data.mjs';
+import { CPT, estimatePrompt, estimateFromCalibration, promptCalibration } from './prompt-estimate.mjs';
 import { applyToolCompaction, contextBudget, planToolCompaction } from './compaction-policy.mjs';
 
 const shrink = [
-  dropOldAttachments,
   ...TOOL_CAPS.map((cap) => (messages) => capToolOutput(messages, cap)),
   ...ANSWER_CAPS.map((cap) => (messages) => capAnswers(messages, cap)),
 ];
@@ -15,12 +14,10 @@ export class HostedContextManager {
   #supportsCount = true;
   #baseline;
   #roundEstimate;
-  #passes;
 
   constructor({ run, source, toolNames, record, checkpoint, prefsFor, getPrompt, getTools, providerMessages, readPromptJson, publish }) {
     Object.assign(this, { run, source, toolNames, record, checkpoint, prefsFor, getPrompt, getTools, providerMessages, readPromptJson, publish });
     this.signal = run.controller.signal;
-    this.#passes = source.delta.passes || [];
   }
 
   #estimate(prompt, tools) {
@@ -56,11 +53,22 @@ export class HostedContextManager {
     run.compacting = true;
     this.publish();
     try {
-      const prompt = await this.getPrompt({ ...source, head, delta: {
+      const summarySource = { ...source, head, delta: {
         ...source.delta, kind: 'summary', assistantId: run.assistant.id, from, upto, passes: [],
-      } });
-      const context = await this.#fitPrompt(prompt, undefined, head, limit);
-      if (context.used > limit) return null;
+      } };
+      let prompt = await this.getPrompt(summarySource);
+      let context = await this.#fitPrompt(prompt, undefined, head, limit);
+      if (context.used > limit) {
+        const transcript = roundsTranscript(this.record().value, run.assistant, from, upto);
+        let flatLength = Math.min(transcript.length, Math.floor(limit * 0.9) * CPT);
+        while (context.used > limit) {
+          this.signal.throwIfAborted();
+          prompt = await this.getPrompt({ ...summarySource, delta: { ...summarySource.delta, flatLength } });
+          context = await this.#measure(prompt, undefined, head);
+          if (!flatLength && context.used > limit) return null;
+          flatLength = Math.floor(flatLength * Math.min(0.8, limit / context.used * 0.9));
+        }
+      }
       const answer = await this.readPromptJson(prompt, this.providerMessages(prompt.messages), this.signal, 300000);
       return answer?.choices?.[0]?.message?.content?.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     } finally {
@@ -69,15 +77,15 @@ export class HostedContextManager {
     }
   }
 
-  async #fitContext(prompt, tools, prefs, promptSource) {
+  async #fitContext(prompt, tools, prefs, promptSource, retryingOverflow) {
     const { window, limit, threshold, target } = contextBudget(prefs, this.source.delta.caps?.ctx);
     if (!window) return { prompt };
     let { head } = promptSource;
     let context = await this.#measure(prompt, tools, head);
-    let goal = limit;
+    let compacted = false;
     const { assistant } = this.run;
-    const plan = prefs.autoCompact !== false && context.used >= threshold && !promptSource.delta.recovery
-      ? planToolCompaction(assistant, prefs) : null;
+    const plan = prefs.autoCompact !== false && (retryingOverflow || context.used >= threshold)
+      ? planToolCompaction(assistant, prefs, { required: true }) : null;
     if (plan) {
       const text = plan.kind === 'summary' ? await this.#summarize(plan, head, Math.min(limit, Math.floor(window * 0.8))) : null;
       if (plan.kind !== 'summary' || text) {
@@ -85,13 +93,19 @@ export class HostedContextManager {
         applyToolCompaction(next, plan, text);
         this.checkpoint(next);
         applyToolCompaction(assistant, plan, text);
+        if (this.#baseline) this.#baseline = { scale: this.#baseline.scale };
         head = this.record().head;
         prompt = await this.getPrompt({ ...promptSource, head });
         context = undefined;
-        goal = target;
+        compacted = true;
       }
     }
-    return { prompt, context: await this.#fitPrompt(prompt, tools, head, goal, context) };
+    if (retryingOverflow && !compacted) {
+      capToolOutput(prompt.messages, TOOL_CAPS.at(-1));
+      capAnswers(prompt.messages, ANSWER_CAPS.at(-1));
+      context = undefined;
+    }
+    return { prompt, context: await this.#fitPrompt(prompt, tools, head, compacted ? target : limit, context) };
   }
 
   async prepareRequest({ recovery, retryingOverflow }) {
@@ -99,10 +113,7 @@ export class HostedContextManager {
     this.signal.throwIfAborted();
     const { source, run } = this;
     const { head, value } = this.record();
-    if (retryingOverflow) {
-      this.#passes = [['attachments'], ['tools', TOOL_CAPS.at(-1)], ['answers', ANSWER_CAPS.at(-1)]];
-    }
-    const promptSource = { ...source, head, delta: { ...source.delta, passes: this.#passes, recovery } };
+    const promptSource = { ...source, head, delta: { ...source.delta, recovery } };
     let prompt = await this.getPrompt(promptSource);
     const prefs = await this.prefsFor(value);
     const permitted = (name) => internalCall(name) ? run.submit
@@ -113,8 +124,8 @@ export class HostedContextManager {
     let context;
     // The browser has already fitted the initial request. After a tool batch,
     // this manager sees the saved results and the tool definitions for the next round.
-    if (this.#followingTools && !retryingOverflow) {
-      ({ prompt, context } = await this.#fitContext(prompt, tools, prefs, promptSource));
+    if (this.#followingTools || retryingOverflow) {
+      ({ prompt, context } = await this.#fitContext(prompt, tools, prefs, promptSource, retryingOverflow));
     }
     const { raw, ...stats } = context ?? this.#estimate(prompt, tools);
     this.#roundEstimate = raw;

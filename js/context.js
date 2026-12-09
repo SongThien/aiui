@@ -1,26 +1,19 @@
 /* Context manager — entry points. What a request costs, and what to do about it.
 
    The window itself comes from state.js (provider metadata → llama.cpp /props →
-   name heuristics → manual override). Against that budget the run uses two
-   passes, cheapest first:
-
-     strip   — no model call. Old attachments are dropped from the request, old
-               tool output and long answers are shortened. Only the outgoing
-               request is touched; stored message contents stay intact.
-               (context-history.js)
-
-     compact — older completed turns use cached notes or answer-only replay;
+   name heuristics → manual override). At the threshold, older completed turns
+               use cached notes or answer-only replay;
                aborted turns and oversized active tool turns are summarized;
                old pairs are omitted oldest-first if more room is needed.
                Stored messages remain visible in chat. (context-compact.js)
 
-   Counting/calibration lives in context-tokens.js. Both passes stop as soon as
-   the estimate is under the limit. */
+   If the compacted request still exceeds the hard limit, old tool output and
+   long answers can be shortened in the request. */
 
 import { capsOf, chatHistoryOffset, prov, requestPrefs, running, serverManagedRun, serverRoundContext } from './state.js';
 import { CPT, anchoredEstimate, armTokens, estimate, primeTokens, reqCacheOf, reqKey, requestTokens } from './context-tokens.js';
-import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput, dropOldAttachments } from './context-history.js';
-import { budget, compact as compactHistory, compactionInFlight, hasFoldableActiveRounds } from './context-compact.js';
+import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput } from './context-history.js';
+import { budget, compact as compactHistory, compactionInFlight } from './context-compact.js';
 import { estimateSavedPrompt, useStoredPrompt } from './prompt-source.js';
 import { inputTokens } from './generation-stats.mjs';
 
@@ -89,7 +82,6 @@ export function contextFor(chat) {
 }
 
 class ContextManager {
-  #lastCompactAt = 0;
   #preparedPrompts = new WeakMap();
 
   constructor(chat) {
@@ -105,29 +97,12 @@ class ContextManager {
     if (round.calls.length) assistant.toolCalls = [...assistant.toolCalls, ...round.calls];
   }
 
-  recordToolResult(call, result) {
-    call.result = result.content;
-    call.isError = result.isError;
-    if (result.images?.length) call.images = result.images;
-    if (result.media?.length) call.media = result.media;
-  }
-
   compact(p, options) {
     return compactHistory(this.chat, p, options);
   }
 
   recoverOverflow({ p, tools, signal }) {
     return this.compact(p, { force: true, tools, activeTurn: true, signal });
-  }
-
-  async #compactAtThreshold(raw, threshold, prefs, p, opts, rewound) {
-    if (raw < threshold) return false;
-    const now = Date.now();
-    const canFold = prefs.compactMode !== 'strip' && opts.activeTurn && hasFoldableActiveRounds(this.chat);
-    if (!rewound && !canFold && now - this.#lastCompactAt <= 60_000) return false;
-    if (!await this.compact(p, opts)) return false;
-    this.#lastCompactAt = now;
-    return true;
   }
 
   // Prepare one request after the latest user message or completed tool batch.
@@ -157,10 +132,6 @@ class ContextManager {
       return withReminder();
     };
     let msgs = withReminder();
-    const attachments = () => {
-      passes.push(['attachments']);
-      stripped += dropOldAttachments(base);
-    };
     const cap = (kind, n) => {
       passes.push([kind, n]);
       stripped += (kind === 'tools' ? capToolOutput : capAnswers)(base, n);
@@ -188,33 +159,20 @@ class ContextManager {
       used = await measure();
     }
     // A submission reminder can reuse the already prepared prefix while it fits.
-    if (b.window && (!prior || used > b.limit)) {
+    const prefs = requestPrefs(c);
+    if (b.window && (!prior || used > b.limit || (prefs.autoCompact && used >= b.threshold))) {
       if (prior) {
         stripped = 0;
         msgs = rebuildPrompt();
         used = await measure();
       }
-      // the untrimmed request — the same number the meter shows. This is what
-      // the compact threshold watches: the stored chat is what keeps growing,
-      // and strip alone is not allowed to absorb the overshoot forever.
-      const raw = used;
-      // strip, cheapest first, until the request fits
-      for (const pass of [attachments, ...TOOL_CAPS.map((n) => () => cap('tools', n)), ...ANSWER_CAPS.map((n) => () => cap('answers', n))]) {
-        if (used <= b.limit) break;
-        pass();
-        used = await measure();
-      }
-      const prefs = requestPrefs(c);
       const rebuild = async () => {
         msgs = rebuildPrompt();
-        if (prefs.compactMode == null || prefs.compactMode === 'background' || (await measure()) > b.limit) attachments();
-        for (const n of TOOL_CAPS) { if ((await measure()) <= b.limit) break; cap('tools', n); }
-        for (const n of ANSWER_CAPS) { if ((await measure()) <= b.limit) break; cap('answers', n); }
         used = await measure();
       };
       if (prefs.autoCompact) {
-        const opts = { tools, activeTurn: running(c.id), signal, threshold: rewound ? b.threshold : undefined };
-        if (await this.#compactAtThreshold(raw, b.threshold, prefs, p, opts, rewound)) {
+        const opts = { tools, activeTurn: running(c.id), signal, required: true, threshold: rewound ? b.threshold : undefined };
+        if (used >= b.threshold && await this.compact(p, opts)) {
           compacted = true;
           await rebuild();
         }
@@ -222,6 +180,13 @@ class ContextManager {
         if (used > b.limit && await this.compact(p, { ...opts, force: true })) {
           compacted = true;
           await rebuild();
+        }
+      }
+      for (const [kind, limits] of [['tools', TOOL_CAPS], ['answers', ANSWER_CAPS]]) {
+        for (const n of limits) {
+          if (used <= b.limit) break;
+          cap(kind, n);
+          used = await measure();
         }
       }
       // nothing left to compact (or auto-compact off) and still over the limit:

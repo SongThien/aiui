@@ -152,7 +152,65 @@ export function replayChat(c, prefs, caps) {
 
     replayMessage(out, m, vision, nativeVideo);
   }
+  if (vision && (c.summary || c.strippedSummary || c.messages.some((m) => m.contextStripped || assistantContext(m, prefs.compactMode)))) {
+    restoreReferencedImages(out, c);
+  }
   return out;
+}
+
+function restoreReferencedImages(messages, chat) {
+  const mentioned = new Set();
+  const attached = new Set();
+  for (const { content, tool_calls: calls } of messages) {
+    const texts = typeof content === 'string' ? [content] : [];
+    if (Array.isArray(content)) {
+      for (const part of content) {
+        if (part.type === 'image_url') attached.add(part.image_url.url);
+        else if (part.type === 'text') texts.push(part.text);
+      }
+    }
+    for (const call of calls || []) texts.push(call.function.arguments);
+    for (const text of texts) {
+      if (!text?.includes('aiui-media://')) continue;
+      for (const [url] of text.matchAll(/aiui-media:\/\/[\w-]+/g)) mentioned.add(url);
+    }
+  }
+  for (const url of attached) mentioned.delete(url);
+  if (!mentioned.size) return;
+
+  // Only reattach images that the original chat made available to the model.
+  const images = new Map();
+  for (const m of chat.messages) {
+    for (const file of m.files || []) {
+      if (file.kind !== 'image' || !file.mediaId) continue;
+      const ref = 'aiui-media://' + file.mediaId;
+      images.set(ref, ref);
+    }
+    const calls = m.rounds?.length ? m.rounds.flatMap((round) => round.calls || []) : m.toolCalls || [];
+    for (const call of calls) {
+      const refs = (call.media || []).filter(({ kind }) => kind === 'image');
+      const urls = call.images || [];
+      for (const [index, url] of urls.entries()) {
+        if (url.startsWith('aiui-media://')) images.set(url, url);
+        else if (refs.length === urls.length) images.set('aiui-media://' + refs[index].id, url);
+      }
+    }
+  }
+  const parts = [];
+  for (const ref of mentioned) {
+    const url = images.get(ref);
+    if (!url || attached.has(url)) continue;
+    parts.push({ type: 'text', text: ref }, { type: 'image_url', image_url: { url } });
+    attached.add(url);
+  }
+  if (!parts.length) return;
+  const user = messages.findLast((m) => m.role === 'user');
+  if (user) {
+    const content = Array.isArray(user.content) ? user.content : [{ type: 'text', text: user.content }];
+    user.content = [...content, ...parts];
+  } else {
+    messages.push({ role: 'user', content: parts });
+  }
 }
 
 function replayAssistant(out, m, prefs, { vision, think }, steeringFollows) {
@@ -440,6 +498,7 @@ export function replaySummary(c, prefs, caps, a, from, upto) {
   if (handoff) req.push({ role: 'assistant', content: handoff });
 
   for (const round of a.rounds.slice(from, upto)) replayRound(req, round, vision, keep);
+  if (vision && handoff) restoreReferencedImages(req, c);
   req.push({ role: 'user', content: SUMMARIZE_NUDGE });
   return req;
 }

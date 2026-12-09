@@ -25,9 +25,9 @@ export function keptToolRounds(prefs) {
   return Math.max(1, Math.min(12, Math.floor(Number(prefs.compactRounds)) || KEEP_ROUNDS));
 }
 
-// A complete submitted handoff can replace all old tool calls. Otherwise
-// retain the configured tail, including anything after the last tool call.
-export function planToolCompaction(message, prefs, { completed = false } = {}) {
+// Prefer the configured tail. When compaction is required and that tail
+// leaves nothing to fold, keep at most the newest round verbatim.
+export function planToolCompaction(message, prefs, { completed = false, required = false } = {}) {
   const rounds = message?.rounds || [];
   const mode = compactMode(prefs.compactMode);
   const replay = message && assistantContext(message, mode);
@@ -40,7 +40,10 @@ export function planToolCompaction(message, prefs, { completed = false } = {}) {
   if (completed && mode === 'submit' && message.turnSummary?.trim()) {
     return { kind: 'submitted', upto: toolIndexes.at(-1) + 1 };
   }
-  const upto = toolIndexes.at(-keptToolRounds(prefs));
+  const keep = keptToolRounds(prefs);
+  const upto = required && toolIndexes.length <= keep
+    ? toolIndexes.at(-1) + (toolIndexes.length === 1 ? 1 : 0)
+    : toolIndexes.at(-keep);
   if (upto == null || upto <= rawFrom) return null;
   return { kind: mode === 'strip' ? 'strip' : 'summary', from: replay?.field === 'earlySummary' ? replay.upto : 0, upto };
 }

@@ -9,7 +9,28 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import WebSocket from 'ws';
 import { agentFor, normalizeAgentSettings } from '../js/agents.mjs';
-import { SUMMARIZE_NUDGE } from '../js/prompt-data.mjs';
+import { replayChat, SUMMARIZE_NUDGE } from '../js/prompt-data.mjs';
+import { applyToolCompaction, planToolCompaction } from '../js/compaction-policy.mjs';
+
+{
+  const prefs = { systemPrompt: '', compactMode: 'submit', compactRounds: 5 };
+  const images = ['keep', 'forget', 'latest'].map((id) => 'aiui-media://' + id);
+  const assistant = { role: 'assistant', rounds: images.map((url, index) => ({
+    calls: [{ id: `call_${index}`, name: 'canvas__render', args: '{}', result: url, images: [url] }],
+  })) };
+  const chat = { messages: [{ role: 'user', content: 'Inspect the layout' }, assistant] };
+  const replayImages = (vision) => replayChat(chat, prefs, { vision, tools: true })
+    .flatMap(({ content }) => Array.isArray(content) ? content : [])
+    .filter(({ type }) => type === 'image_url').map(({ image_url }) => image_url.url);
+  assert.deepEqual(replayImages(true), images);
+  const plan = planToolCompaction(assistant, prefs, { required: true });
+  assert.equal(plan.upto, 2, 'the compaction threshold can override the configured raw round count');
+  applyToolCompaction(assistant, plan, `Keep inspecting ${images[0]}.`);
+  assert.deepEqual(replayImages(true), [images[0], images[2]]);
+  assert.deepEqual(replayImages(false), []);
+  assert.equal(assistant.rounds.length, 3, 'old images remain available to the chat UI');
+  console.log('PASS  Compaction reattaches only images referenced by the replay');
+}
 
 const dir = mkdtempSync(join(tmpdir(), 'aiui-live-chat-'));
 const provider = createServer(async (req, res) => {
@@ -42,6 +63,10 @@ const provider = createServer(async (req, res) => {
         name: 'canvas__create', arguments: '{"content":"# Compact test"}',
       } }] }
       : { content: 'Hosted compaction complete.' };
+    if (compactGenerations === 2) {
+      assert(request.messages.some(({ content }) => typeof content === 'string' && content.includes('Saved hosted handoff.')));
+      assert(!request.messages.some(({ tool_call_id }) => tool_call_id === 'call_compact_1'));
+    }
     if (compactGenerations === 3) {
       const results = request.messages.filter(({ role }) => role === 'tool').map(({ tool_call_id }) => tool_call_id);
       replayedCompactSummary = request.messages.some(({ content }) => typeof content === 'string' && content.includes('Saved hosted handoff.'))
@@ -49,7 +74,7 @@ const provider = createServer(async (req, res) => {
     }
     const events = [
       { choices: [{ delta }] },
-      { choices: [], usage: { prompt_tokens: compactGenerations <= 2 ? 29000 : 4000, completion_tokens: 10 } },
+      { choices: [], usage: { prompt_tokens: compactGenerations === 1 ? 29000 : 4000, completion_tokens: 10 } },
     ];
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n');

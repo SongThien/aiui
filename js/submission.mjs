@@ -4,6 +4,7 @@ export const SYSTEM_REQUEST = 'system_request';
 export const handoffDetails = [
   'Capture the outcome, key tool findings, and decisions or user requirements that affect follow-up.',
   'Copy exact IDs, paths, links, or version names needed later and say what each identifies.',
+  'Keep the exact aiui-media:// link for each image the next model needs to see. Omit links to images that are no longer relevant.',
   'Record what was archived and where to retrieve it. If archiving is still needed, name the items and mark it as pending.',
   'Keep notes that would change the next action, including verification status, errors, blockers, and what remains to do.',
   'Use short bullets when helpful. Keep relevant items only and exclude credentials and raw tool logs.',
