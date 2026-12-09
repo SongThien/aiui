@@ -53,7 +53,7 @@ const srv = spawn(process.execPath, ['server.js'], {
 mock.stdout.on('data', (c) => (mlog += c)); mock.stderr.on('data', (c) => (mlog += c));
 srv.stdout.on('data', (c) => (slog += c)); srv.stderr.on('data', (c) => (slog += c));
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.AIUI_CHROMIUM_PATH });
 try {
   await waitUp(`http://localhost:${MOCK}/v1/models`, mock, 'mock provider', () => mlog);
   await waitUp(`${BASE}/api/mcp`, srv, 'server', () => slog);
@@ -186,6 +186,23 @@ try {
     const shallowOk = shallowRaw && !shallowFolded;
     const shallowReplay = textOf(ctx.buildMessages(shallow, p));
     const shallowAllRaw = shallowReplay.includes('shR1') && shallowReplay.includes('shR2') && shallowReplay.includes('shR3');
+
+    st.settings.compactMode = 'submit';
+    const manual = { id: 'manual-recent', title: 'Manual compact', messages: [
+      { id: 'mc-u1', role: 'user', content: 'Previous request' },
+      { id: 'mc-a1', role: 'assistant', turnSummary: 'Previous handoff',
+        rounds: [toolRound('old-tool-output', 10000), { text: 'Previous final answer', calls: [] }] },
+      { id: 'mc-u2', role: 'user', content: 'Resume the work' },
+      { id: 'mc-a2', role: 'assistant', rounds: [toolRound('fresh-tool-output', 100)] },
+    ] };
+    const autoSkippedRecent = !await ctx.compact(manual, p);
+    const manualFoldedRecent = await ctx.compact(manual, p, { manual: true });
+    const manualReplay = textOf(ctx.buildMessages(manual, p));
+    const manualRecentOk = autoSkippedRecent && manualFoldedRecent
+      && manualReplay.includes('Previous handoff') && manualReplay.includes('Previous final answer')
+      && manualReplay.includes('Resume the work') && manualReplay.includes('fresh-tool-output')
+      && !manualReplay.includes('old-tool-output') && manual.messages[1].rounds.length === 2;
+    st.settings.compactMode = 'background';
 
     // The oldest of three completed tool turns has the big result, so it falls
     // back to the user prompt + final answer while the two newest stay raw.
@@ -398,7 +415,7 @@ try {
       abortedSummary, abortedCalls: abortedCalls.length,
       activeSummary, activeCalls: activeCalls.length, activeFrom: activeAssistant.roundsFrom || 0, repeatedFold,
       prefetched, eagerFold, eagerCalls: calls.length, eagerOver: overTarget, eagerFrom: ea.roundsFrom || 0, recentRaw,
-      shallowOk, shallowAllRaw, shallowFrom: shallow.messages[1].roundsFrom || 0,
+      shallowOk, shallowAllRaw, shallowFrom: shallow.messages[1].roundsFrom || 0, manualRecentOk,
       anchorOk, otherChat, sameChatGrown, shrank,
       promptStripOk, tailCalls: tailCalls.length, tailStripped: tailTurnFlags.filter(Boolean).length,
       fpAppend, fpEdit,
@@ -435,6 +452,7 @@ try {
   ok('the two newest completed tool turns stay raw', out.recentRaw);
   ok('a press keeps every round raw when the chat fits (force is not deeper)', out.shallowOk, `roundsFrom=${out.shallowFrom}`);
   ok('the unpressed replay keeps all three tool rounds', out.shallowAllRaw);
+  ok('manual compact replays the recent tool turn summary and preserves the latest work and original rounds', out.manualRecentOk);
   ok('an append-only send keeps the prefix reusable', out.fpAppend && out.fpAppend.kept === out.fpAppend.total - 1 && out.fpAppend.reuse > 0, JSON.stringify(out.fpAppend));
   ok('a rewritten first turn is named as the re-read start', out.fpEdit && out.fpEdit.kept === 1 && out.fpEdit.reuse < out.fpAppend.reuse, JSON.stringify(out.fpEdit)); // index 0 is the static system prompt
   ok('a compact is sized by the exact count, not the chars guess (image-heavy chat lands at the allowance)',

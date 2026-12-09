@@ -4,6 +4,20 @@ export const IMAGE_TOKENS = 1000;
 export const AUDIO_BYTES_PER_TOKEN = 2000;
 export const TOOL_CALL_OVERHEAD = 10;
 
+export function promptCalibration(estimate, actual, previousScale = 1) {
+  const ratio = estimate > 0 ? actual / estimate : 0;
+  const scale = ratio > 0 ? Math.min(3, Math.max(0.5, previousScale + 0.35 * (ratio - previousScale))) : previousScale;
+  return { estimate, actual, scale };
+}
+
+export function estimateFromCalibration(raw, baseline) {
+  const scale = baseline?.scale ?? 1;
+  if (baseline?.estimate > 0 && raw >= baseline.estimate * 0.5) {
+    return Math.max(0, baseline.actual + Math.ceil((raw - baseline.estimate) * scale));
+  }
+  return Math.ceil(raw * scale);
+}
+
 function contentTokens(content, textTokens, imageTokens) {
   if (content == null) return 0;
   if (typeof content === 'string') return textTokens(content);

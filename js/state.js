@@ -9,7 +9,7 @@ import { canvasLive, loadCanvas } from './canvas.js';
 import { canvasDocDelete, canvasDocGet, forgetServerCanvas } from './canvas-store.js';
 import { migrateLocalMedia } from './media-store.js';
 import { mediaDeleteAll, mediaDeleteChat } from './media.js';
-import { renderChatList, renderHints, renderLiveProgress, renderThread, setStickToBottom } from './render.js';
+import { renderChatList, renderHints, renderLiveProgress, renderThread, renderTokenHint, setStickToBottom } from './render.js';
 import { onSync } from './sync.js';
 import { EMPTY_SAMPLING_NUMS, normalizeSampling } from './sampling.js';
 import { modelReasoning } from './sampling-core.mjs';
@@ -811,6 +811,7 @@ export function startServerChatSync() {
         if (replyChanged || !activeId || force) {
           const msgId = (serverRuns.get(activeId) || tabRuns.get(activeId))?.msgId;
           if (!renderLiveProgress(activeId, msgId)) renderThread();
+          else renderTokenHint();
           const preview = serverRuns.get(activeId)?.cur?.calls?.find((call) => call.name === 'canvas__create' && call.result == null);
           if (preview) canvasLive(preview.name, preview.args, activeId);
         }
@@ -1132,6 +1133,10 @@ const isRemoteRunning = (id) => !running(id) && (remoteRuns.has(id) || serverRun
 export const remoteServerRunId = (id) => serverRuns.get(id)?.id || '';
 
 export const serverManagedRun = (id) => serverRuns.get(id)?.managed ? serverRuns.get(id).id : '';
+export function serverRoundContext(chatId, msgId) {
+  const run = serverRuns.get(chatId);
+  return run?.managed && run.msgId === msgId ? run : null;
+}
 export async function finishServerTurn(c, id) {
   if (!chats.includes(c)) return;
   await serverChats.rebase(c);

@@ -28,7 +28,7 @@ function liveChat(workspace, onChange) {
 
   function reset(run) {
     Object.assign(run, { started: Date.now(), decoder: new StringDecoder('utf8'), pending: '',
-      text: '', think: '', calls: new Map(), liveCalls: null, complete: false, usage: null, field: undefined });
+      text: '', think: '', calls: new Map(), liveCalls: null, complete: false, usage: null, context: null, field: undefined });
     touch(run);
   }
 
@@ -49,9 +49,13 @@ function liveChat(workspace, onChange) {
 
   function append(run, chunk) {
     const delta = chunk?.choices?.[0]?.delta || chunk?.choices?.[0]?.message;
+    const previousUsage = run.usage;
     if (run.readUsage) run.usage = run.readUsage(run.usage, chunk);
     else if (chunk?.usage) run.usage = chunk.usage;
-    if (!delta) return;
+    if (!delta) {
+      if (run.usage !== previousUsage) touch(run);
+      return;
+    }
     run.version++;
     if (typeof delta.content === 'string') run.text += delta.content;
     const thinking = delta.reasoning_content || delta.reasoning;
@@ -85,6 +89,7 @@ function liveChat(workspace, onChange) {
     return {
       chatId: run.chatId, id: run.id, msgId: run.assistant.id, version: run.version,
       roundCount: run.assistant.rounds?.length || 0, managed: run.managed,
+      context: run.context, usage: run.usage, compacting: run.compacting,
       cur: { text: run.submit ? '' : run.text, think: run.think, field: run.field, defaultReasoningEffort: run.defaultReasoningEffort, calls },
     };
   }

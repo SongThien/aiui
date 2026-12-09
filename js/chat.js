@@ -16,7 +16,7 @@ import { providerFetch } from './provider-delta.js';
 import { flushServerChats, hasToolApproval, refreshAgentSettings, saveToolApproval } from './state.js';
 import { api, serverMode } from './server-api.js';
 import { allowSubmission, internalCall, internalPrefix, readSubmission, submissionReminder, submissionTool } from './submission.mjs';
-import { askOnce, calibrate, compact, ctxStats, isOverflow, prefetchChat, prepareMessages } from './context.js';
+import { askOnce, calibrate, compact, ctxStats, isOverflow, prefetchChat, prepareMessages, resetContextStats } from './context.js';
 import { readGenerationUsage, sumGenerationUsage } from './generation-stats.mjs';
 import { onSync, post, syncSupported } from './sync.js';
 
@@ -494,6 +494,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
 
   try {
     runs.set(c.id, live);
+    resetContextStats(c);
     setBusy(true, c.id);
     await sampleDeferredVideoFrames(c, prefs, caps, signal);
     if (user?.files.length) {

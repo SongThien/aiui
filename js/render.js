@@ -1,7 +1,7 @@
 /* Chat list + message thread rendering. */
-import { activeId, busy, capsOf, chat, chats, chatHistoryOffset, loadOlderChatTurns, deleteChat, isRemoteRunning, prov, requestPrefs, running, saveChats, serverLiveMessage, settings, switchChat } from './state.js';
+import { activeId, busy, capsOf, chat, chats, chatHistoryOffset, flushServerChats, loadOlderChatTurns, deleteChat, isRemoteRunning, prov, requestPrefs, running, saveChats, serverLiveMessage, serverManagedRun, settings, switchChat } from './state.js';
 import { continueChat, deleteUserMessage, editMessage, regenerate, send } from './chat.js';
-import { compact, peek, peekAsync, scaleFactor } from './context.js';
+import { compact, lastHostedPrompt, peek, peekAsync, scaleFactor } from './context.js';
 import { CPT } from './prompt-estimate.mjs';
 import { inputTokens, outputTokens, sumGenerationUsage } from './generation-stats.mjs';
 import { activeTools, mcpTools } from './mcp.js';
@@ -446,6 +446,10 @@ function ctxDivider(c) {
 const compacting = new WeakSet();
 async function doCompact(c, btn = null) {
   if (!c || compacting.has(c)) return;
+  if (isRemoteRunning(c.id) || serverManagedRun(c.id)) {
+    toast('Wait for the current turn to finish before compacting manually.', 'warn');
+    return;
+  }
   compacting.add(c);
   const prevHtml = btn?.innerHTML;
   if (btn) { btn.textContent = 'Compacting…'; btn.disabled = true; }
@@ -456,7 +460,15 @@ async function doCompact(c, btn = null) {
     const caps = capsOf(p);
     const tools = caps.tools ? [...activeTools(c)] : [];
     if (caps.tools && requestPrefs(c).compactMode === 'submit') tools.push(submissionTool);
-    ok = await compact(c, p, { tools, activeTurn: running(c.id) });
+    ok = await compact(c, p, { tools, activeTurn: running(c.id), manual: true });
+    if (ok && serverMode() && !await flushServerChats(false, c.id)) throw new Error('The compacted context could not be saved.');
+    if (ok) {
+      const next = await peekAsync(c, p, tools).catch(() => peek(c, p, tools));
+      toast(`Compacted context. Next prompt ${next.exact ? 'count' : 'estimate'}: ${next.used.toLocaleString()} tokens.`);
+    }
+  } catch (error) {
+    toast(error.message, 'err');
+    return;
   } finally {
     if (btn && prevHtml != null) { btn.innerHTML = prevHtml; btn.disabled = false; }
     compacting.delete(c);
@@ -465,7 +477,7 @@ async function doCompact(c, btn = null) {
     if (ok && !busy) renderThread();
     renderHints();
   }
-  if (!ok) notify('Nothing to compact — every remaining turn and tool round is already the kept recent part.', 'err', { id: 'compact-' + c.id, title: 'Compaction did nothing' });
+  if (!ok) notify('No additional context was compacted.', 'warn', { id: 'compact-' + c.id, title: 'Context unchanged' });
 }
 
 /* The hint-bar Compact button: always visible and in reach, no threshold
@@ -619,7 +631,8 @@ function renderTokenHint() {
   // has been actually sent to (see context.js): counting preloads the model on
   // llama.cpp-style servers, and a load the user never asked for blocks the
   // server exactly when they are switching models
-  if (c && !busy) refreshTokenHint(c, p, tools);
+  if (c && !busy && !isRemoteRunning(c.id)) refreshTokenHint(c, p, tools);
+  else hintSeq++;
 }
 
 /* Ask the provider to count the next request exactly (llama.cpp-style
@@ -630,7 +643,7 @@ async function refreshTokenHint(c, p, tools) {
   const seq = ++hintSeq;
   try {
     const s = await peekAsync(c, p, tools);
-    if (seq === hintSeq && chat() === c && !busy && s?.exact) paintTokenHint(c, s);
+    if (seq === hintSeq && chat() === c && !busy && !isRemoteRunning(c.id) && s?.exact) paintTokenHint(c, s);
   } catch { /* the synchronous paint stands */ }
 }
 
@@ -639,14 +652,25 @@ function paintTokenHint(c, s) {
   const el = $('tokenHint');
   const msgs = `${c?.messages.length || 0} messages`;
   if (!s.window) { el.textContent = msgs; el.className = ''; el.title = 'No context window known for this model — set one in Settings → General.'; el.onclick = null; el.style.cursor = ''; return; }
+  if (s.pending) {
+    el.textContent = s.compacting ? 'Compacting context…' : 'Preparing prompt…';
+    el.className = '';
+    el.title = 'The server has yet to report context for this round.';
+    el.onclick = null;
+    el.style.cursor = '';
+    $('ctxPop').classList.add('hidden');
+    return;
+  }
   hintSnap = c; // the breakdown popover re-peeks from the live chat when it opens
+  const label = s.hosted ? 'Current prompt' : !s.live && c ? 'Next prompt' : '';
+  const status = s.compacting ? 'Compacting context…' : label || msgs;
   // The message count is its own span so the phone layout can fold it away and
   // keep the used/total ratio — the part the meter exists for — in view. The
   // wheel carries the same ratio for the eye: hover shows the tooltip, click
   // opens the full breakdown.
   el.replaceChildren(
     wheelNode(s.pct),
-    Object.assign(document.createElement('span'), { className: 't-msgs', textContent: `${msgs} · ` }),
+    Object.assign(document.createElement('span'), { className: 't-msgs', textContent: `${status} · ` }),
     `${fmtTok(s.used)}/${fmtTok(s.window)} (${s.pct}%)`,
   );
   if (s.stripped) el.append(Object.assign(document.createElement('span'), { className: 't-trim', textContent: ` · ${s.stripped} trimmed` }));
@@ -666,10 +690,12 @@ function paintTokenHint(c, s) {
       : ` Only the first ${s.cache.kept} of ${s.cache.total} messages (~${fmtTok(s.cache.reuse)} tokens) match the previous send — from message ${s.cache.kept + 1} the server re-reads.${s.compacted ? ' The compact rewrote the prefix.' : ''}${s.stripped ? ' Trimming rewrote an old message.' : ''}`
     : '';
   const how = s.exact
-    ? 'Counted exactly by the provider\u2019s own tokenizer.'
+    ? 'Based on token counts from the provider.'
     : cal !== 1 ? `Estimate is calibrated ×${cal.toFixed(2)} against real usage.` : '';
-  const usage = s.live ? 'for the current prompt and streaming reply' : 'for the next request';
-  el.title = `${s.used} tokens ${s.exact ? 'counted exactly' : 'estimated'} ${usage}, ${fmtTok(s.limit)} usable of a ${fmtTok(s.window)} window (max_tokens is held back). Older attachments, tool output and long answers are trimmed automatically before sending.${how ? ' ' + how : ''}${cache}${live} Click for the full breakdown.`;
+  const usage = s.live ? label ? `for the ${label.toLowerCase()}` : 'for the current prompt and streaming reply' : 'for the next request before trimming';
+  const lastPrompt = s.live ? null : lastHostedPrompt(c);
+  const previous = lastPrompt == null ? '' : ` Last prompt sent: ${lastPrompt.toLocaleString()} tokens.`;
+  el.title = `${s.used} tokens ${s.exact ? 'counted exactly' : 'estimated'} ${usage}, ${fmtTok(s.limit)} usable of a ${fmtTok(s.window)} window (max_tokens is held back).${previous} Older attachments, tool output and long answers are trimmed automatically before sending.${how ? ' ' + how : ''}${cache}${live} Click for the full breakdown.`;
 }
 
 /* The meter's usage wheel: a 13px ring whose filled arc is the share of the
@@ -713,16 +739,18 @@ function paintCtxPop(c) {
   if (!c) return false;
   const p = prov(c);
   const s = peek(c, p, capsOf(p).tools ? activeTools(c) : []);
-  if (!s.window) return false;
+  if (!s.window || s.pending) return false;
   const cal = scaleFactor(c?.id);
   const rows = [
-    [s.live ? 'Current prompt and reply' : 'Next request', `${fmtTok(s.used)} / ${fmtTok(s.window)} tokens (${s.pct}%)`],
+    [s.hosted ? 'Current prompt' : s.live ? 'Current prompt and reply' : 'Next request before trimming', `${s.used.toLocaleString()} / ${s.window.toLocaleString()} tokens (${s.pct}%)`],
     ['Usable', `${fmtTok(s.limit)} — max_tokens held back`],
     ['Messages', `${c.messages.length}${s.stripped ? ` · ${s.stripped} trimmed` : ''}`],
-    ['Count', s.exact ? 'exact — provider tokenizer' : cal !== 1 ? `estimate, calibrated ×${cal.toFixed(2)}` : 'estimate'],
+    ['Count', s.exact ? 'provider token count' : cal !== 1 ? `estimate, calibrated ×${cal.toFixed(2)}` : 'estimate'],
   ];
+  const lastPrompt = lastHostedPrompt(c);
+  if (!s.live && lastPrompt != null) rows.splice(1, 0, ['Last prompt sent', `${lastPrompt.toLocaleString()} tokens`]);
   if (s.cache && s.cache.kept >= 0) rows.push(['Prefix', s.cache.kept >= s.cache.total ? 'unchanged — cached prefill reusable' : `first ${s.cache.kept} of ${s.cache.total} messages reusable (~${fmtTok(s.cache.reuse)})`]);
-  if (s.live) rows.push(['Live', 'growing with the streamed reply']);
+  if (s.live && !s.hosted) rows.push(['Live', 'growing with the streamed reply']);
   const body = $('ctxPopBody');
   body.replaceChildren(
     ...rows.map(([k, v]) => {

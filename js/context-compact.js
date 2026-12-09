@@ -14,6 +14,7 @@ import { replayChat, replaySummary, roundsTranscript, stripSummaryTokenLimit, st
 
 import { capsOf, chatHistoryOffset, compactEarlierChatTurns, flushServerChats, prov, requestPrefs, saveChats } from './state.js';
 import { api } from './server-api.js';
+import { applyToolCompaction, compactionAllowance, contextBudget, keptToolRounds, planToolCompaction } from './compaction-policy.mjs';
 import { startsChatTurn } from './chat-window.mjs';
 import { compactMode } from './submission.mjs';
 import { apiBase, headers, readSse } from './chat.js';
@@ -21,36 +22,24 @@ import { dismiss, notify, toast } from './util.js';
 import { CPT, anchoredEstimate, armTokens, estimate, requestTokens } from './context-tokens.js';
 import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput, dropOldAttachments, turnStarts } from './context-history.js';
 
-export const KEEP_ROUNDS = 1;      // the shipped default: a fold leaves only the freshest tool
-                                   // round raw. Settings → General raises it ("Fold keeps raw");
-                                   // background summaries may retain more rounds.
+export { KEEP_ROUNDS } from './compaction-policy.mjs';
 const KEEP_TOOL_TURNS = 2;
 
 /* How many of the freshest tool rounds a fold leaves verbatim. Raising it keeps
    the model's own recent tool work word-for-word — at the cost of a deeper fold
    into the older turns to reach the compact-keep allowance. */
-const rawRounds = (c) => Math.max(1, Math.min(12, Number(requestPrefs(c).compactRounds) || KEEP_ROUNDS));
+const rawRounds = (c) => keptToolRounds(requestPrefs(c));
 
 const lastAssistant = (c) => c.messages.findLast((m) => m.role === 'assistant');
 
-function activeRoundsToKeep(c, a) {
-  let remaining = rawRounds(c);
-  for (let i = a.rounds.length - 1; i >= 0; i--) {
-    if (a.rounds[i].calls?.length && --remaining === 0) return a.rounds.length - i;
-  }
-  return a.rounds.length;
-}
-
 export function hasFoldableActiveRounds(c) {
-  const a = lastAssistant(c);
-  return a?.rounds?.slice(a.roundsFrom || 0, a.rounds.length - activeRoundsToKeep(c, a))
-    .some((round) => round.calls?.length);
+  return !!planToolCompaction(lastAssistant(c), requestPrefs(c));
 }
 
 /* How much of the window remains after compaction (Settings → General, default
    24%). Old tool work is summarized first, then old user/assistant turns are
    omitted until the request reaches this allowance. */
-export const compactAllowance = (window, c) => Math.max(1024, Math.floor((window * (Number(requestPrefs(c).compactKeep) || 24)) / 100));
+export const compactAllowance = (window, c) => compactionAllowance(window, requestPrefs(c));
 
 /* The in-conversation summary pass: the turn's beginning is sent back in its
    real message form (user message, assistant tool calls, tool results), ending
@@ -62,13 +51,7 @@ export { SUMMARIZE_NUDGE };
    needs room, so the configured max_tokens (or a slice of the window) is held
    back, plus a small margin for the rough estimate. */
 export function budget(p = prov(), caps = capsOf(p), c) {
-  const prefs = requestPrefs(c);
-  const window = Number(prefs.contextWindow) > 0 ? Number(prefs.contextWindow) : Number(caps.ctx) || 0;
-  if (!window) return { window: 0, limit: 0, reserve: 0 };
-  const maxTokens = prefs.samplingMode === 'custom' ? Number(prefs.maxTokens) : 0;
-  const reserve = maxTokens > 0 ? maxTokens : Math.min(1024, Math.floor(window * 0.15));
-  const margin = Math.floor(window * 0.03);
-  return { window, reserve, limit: Math.max(256, window - reserve - margin) };
+  return contextBudget(requestPrefs(c), caps.ctx);
 }
 
 const hasToolCalls = (m) => m.role === 'assistant' && (m.rounds?.some((r) => r.calls?.length) || m.toolCalls?.length);
@@ -230,11 +213,10 @@ async function summarizeStrippedTurns(c, p, caps, limit, used, signal) {
 /* Fold tool rounds with a cached note when possible. Generation is reserved
    for aborted turns and oversized active turns; ordinary cache misses use an
    answer-only replay instead. */
-async function compactRounds(c, p, a, { allowAnswerOnly = false, generate = false, keep = rawRounds(c), signal } = {}) {
+async function compactRounds(c, p, a, { allowAnswerOnly = false, generate = false, keep = rawRounds(c), from = a?.roundsFrom || 0, signal } = {}) {
   signal?.throwIfAborted();
   if (!a || a.role !== 'assistant' || !a.rounds?.length) return false;
   if (typeof a.contextAnswerOnly === 'string' && a.contextResumeFrom == null) return false;
-  const from = a.roundsFrom || 0;
   const upto = a.rounds.length - keep;
   if (upto <= from) return false; // nothing new since the last rounds-compaction
 
@@ -248,11 +230,7 @@ async function compactRounds(c, p, a, { allowAnswerOnly = false, generate = fals
   const cache = a.prefetched || {};
   const deep = Object.keys(cache).map(Number).filter((k) => k > from && k >= upto).sort((x, y) => x - y)[0];
   if (deep != null) {
-    a.earlySummary = cache[deep];
-    a.roundsFrom = deep;
-    delete a.contextFold;
-    delete a.contextAnswerOnly;
-    delete a.contextResumeFrom;
+    applyToolCompaction(a, { kind: 'summary', upto: deep }, cache[deep]);
     saveChats();
     return true;
   }
@@ -267,11 +245,7 @@ async function compactRounds(c, p, a, { allowAnswerOnly = false, generate = fals
       toast(`Could not summarise this tool turn: ${err.message}`, 'err');
       return false;
     }
-    a.earlySummary = text;
-    a.roundsFrom = upto;
-    delete a.contextFold;
-    delete a.contextAnswerOnly;
-    delete a.contextResumeFrom;
+    applyToolCompaction(a, { kind: 'summary', upto }, text);
     saveChats();
     return true;
   }
@@ -306,7 +280,7 @@ async function compactRounds(c, p, a, { allowAnswerOnly = false, generate = fals
   3. older completed turns use a cached note or answer-only replay;
   4. old user/assistant turns are omitted oldest-first until the request fits.
   The allowance is the smaller of the configured target and hard limit. */
-async function compactNow(c, p = prov(c), { tools = null, activeTurn = false, force = false, signal, threshold } = {}) {
+async function compactNow(c, p = prov(c), { tools = null, activeTurn = false, force = false, manual = false, signal, threshold } = {}) {
   signal?.throwIfAborted();
   notify('Compacting the conversation…', 'wait', { id: 'compact-' + c.id, title: `Compacting ${c.title || 'chat'}` });
   const caps = capsOf(p);
@@ -364,14 +338,33 @@ async function compactNow(c, p = prov(c), { tools = null, activeTurn = false, fo
   if (live && hasToolCalls(live) && !outOfTime() && (await body()) > target) {
     if (mode === 'submit') {
       // A hard limit can require folding the last raw round as well.
-      const keep = force ? 0 : activeRoundsToKeep(c, live);
-      if (await compactRounds(c, p, live, { generate: true, keep, signal })) changed = true;
+      const plan = planToolCompaction(live, requestPrefs(c));
+      if (force || plan) {
+        const keep = force ? 0 : live.rounds.length - plan.upto;
+        if (await compactRounds(c, p, live, { generate: true, keep, from: plan?.from, signal })) changed = true;
+      }
     } else if (await foldRounds(live, { generate: true, keep: rawRounds(c), complete: false, signal })) changed = true;
   }
 
+  // With an explicit request, compact recent tool turns in place without
+  // omitting their user prompts or the freshest unfinished work.
+  if (manual && !activeTurn) {
+    for (const a of protectedTurns) {
+      if (outOfTime() || (changed && (await body()) <= target)) break;
+      const plan = planToolCompaction(a, requestPrefs(c), { completed: true });
+      if (!plan) continue;
+      if (plan.kind === 'summary') {
+        if (await compactRounds(c, p, a, { generate: true, keep: a.rounds.length - plan.upto, from: plan.from, signal })) changed = true;
+      } else {
+        applyToolCompaction(a, plan);
+        changed = true;
+      }
+    }
+  }
+
   // Omit old user/assistant turns oldest-first as complete pairs. Keep the
-  // current turn and the two newest completed tool turns intact.
-  const omitLimit = mode === 'background' || threshold != null ? target : b.limit;
+  // current turn and the two newest completed tool turns in the replay.
+  const omitLimit = manual || mode === 'background' || threshold != null ? target : b.limit;
   if (mode === 'strip') {
     try {
       if (!outOfTime() && await summarizeStrippedTurns(c, p, caps, omitLimit, await body(), signal)) changed = true;

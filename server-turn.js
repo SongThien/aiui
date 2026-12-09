@@ -194,7 +194,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
   async function generate(run, input) {
     const { toolRoundLimit } = await import('./js/agents.mjs');
     const { internalCall, readSubmission } = await import('./js/submission.mjs');
-    const { readGenerationUsage, sumGenerationUsage } = await import('./js/generation-stats.mjs');
+    const { inputTokens, readGenerationUsage, sumGenerationUsage } = await import('./js/generation-stats.mjs');
     const { TOOL_CAPS, ANSWER_CAPS } = await import('./js/prompt-data.mjs');
     run.readUsage = readGenerationUsage;
     const { source, request, toolNames } = input;
@@ -209,8 +209,21 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     let inProgress;
     let followingTools = false;
     let supportsCount = true;
-    const { estimatePrompt } = await import('./js/prompt-estimate.mjs');
+    let baseline;
+    let roundEstimate;
+    const { estimatePrompt, estimateFromCalibration, promptCalibration } = await import('./js/prompt-estimate.mjs');
     const { dropOldAttachments, capToolOutput, capAnswers } = await import('./js/prompt-data.mjs');
+    const { applyToolCompaction, contextBudget, planToolCompaction } = await import('./js/compaction-policy.mjs');
+    const shrink = [
+      dropOldAttachments,
+      ...TOOL_CAPS.map((cap) => (messages) => capToolOutput(messages, cap)),
+      ...ANSWER_CAPS.map((cap) => (messages) => capAnswers(messages, cap)),
+    ];
+
+    const estimateContext = (prompt, tools) => {
+      const raw = estimatePrompt(prompt.messages, tools);
+      return { used: estimateFromCalibration(raw, baseline), raw, exact: false };
+    };
 
     const measure = async (prompt, tools, head) => {
       if (supportsCount) {
@@ -219,64 +232,68 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         const countPrompt = await getPrompt({ ...source, head }, target.href);
         const j = await readPromptJson(countPrompt, providerMessages(prompt.messages), signal, 3500, tools);
         const count = Number(j?.input_tokens ?? j?.count);
-        if (Number.isFinite(count) && count > 0) return count;
+        if (Number.isFinite(count) && count > 0) return { used: count, exact: true };
         supportsCount = false;
       }
-      return estimatePrompt(prompt.messages, tools);
+      return estimateContext(prompt, tools);
+    };
+
+    const fitPrompt = async (prompt, tools, head, limit, context) => {
+      context ??= await measure(prompt, tools, head);
+      for (const pass of shrink) {
+        if (context.used <= limit) break;
+        pass(prompt.messages);
+        context = await measure(prompt, tools, head);
+      }
+      return context;
+    };
+
+    const summarize = async ({ from, upto }, head, limit) => {
+      run.compacting = true;
+      liveChats.touch(run);
+      try {
+        const prompt = await getPrompt({ ...source, head, delta: {
+          ...source.delta, kind: 'summary', assistantId: assistant.id, from, upto, passes: [],
+        } });
+        const context = await fitPrompt(prompt, undefined, head, limit);
+        if (context.used > limit) return null;
+        const answer = await readPromptJson(prompt, providerMessages(prompt.messages), signal, 300000);
+        return answer?.choices?.[0]?.message?.content?.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+      } finally {
+        run.compacting = false;
+        liveChats.touch(run);
+      }
     };
 
     const fitContext = async (prompt, tools, current, prefs, promptSource) => {
-      const window = Number(prefs.contextWindow) || Number(source.delta.caps?.ctx);
-      if (!Number.isFinite(window) || window <= 0) return prompt;
-      const reserve = (prefs.samplingMode === 'custom' && Number(prefs.maxTokens)) || Math.min(1024, Math.floor(window * 0.15));
-      const limit = Math.max(256, window - reserve - Math.floor(window * 0.03));
-      const threshold = Math.min(limit, Math.floor(window * (Number(prefs.compactAt) || 85) / 100));
-      const used = await measure(prompt, tools, current.head);
-      const keep = Math.max(1, Math.min(12, Number(prefs.compactRounds) || 1));
-      const toolRounds = assistant.rounds.map((round, index) => round.calls?.length ? index : -1).filter((index) => index >= 0);
-      const from = assistant.roundsFrom || 0;
-      const upto = toolRounds.at(-keep) ?? 0;
-      if (prefs.autoCompact !== false && used >= threshold && upto > from && !recovery) {
-        const next = { ...assistant };
-        if (prefs.compactMode === 'strip') {
-          next.contextFold = { upto, complete: false };
-        } else {
-          const summary = await getPrompt({ ...source, head: current.head, delta: {
-            ...source.delta, kind: 'summary', assistantId: assistant.id, from, upto, passes: [],
-          } });
-          const answer = await readPromptJson(summary, providerMessages(summary.messages), signal, 300000);
-          const text = answer?.choices?.[0]?.message?.content?.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-          if (text) {
-            next.earlySummary = text;
-            next.roundsFrom = upto;
-            delete next.contextFold;
-            delete next.contextAnswerOnly;
-          }
-        }
-        if (next.earlySummary !== assistant.earlySummary || next.contextFold !== assistant.contextFold) {
-          delete next.contextResumeFrom;
+      const { window, limit, threshold, target } = contextBudget(prefs, source.delta.caps?.ctx);
+      if (!window) return { prompt };
+      let head = current.head;
+      let context = await measure(prompt, tools, head);
+      let goal = limit;
+      const plan = prefs.autoCompact !== false && context.used >= threshold && !recovery
+        ? planToolCompaction(assistant, prefs) : null;
+      if (plan) {
+        const text = plan.kind === 'summary' ? await summarize(plan, head, Math.min(limit, Math.floor(window * 0.8))) : null;
+        if (plan.kind !== 'summary' || text) {
+          const next = { ...assistant };
+          applyToolCompaction(next, plan, text);
           checkpoint(run, next);
-          Object.assign(assistant, next);
-          const head = workspace.record('chats', run.chatId).head;
+          applyToolCompaction(assistant, plan, text);
+          head = workspace.record('chats', run.chatId).head;
           prompt = await getPrompt({ ...promptSource, head });
+          context = undefined;
+          goal = target;
         }
       }
-      const latest = workspace.record('chats', run.chatId).head;
-      let cost = latest === current.head ? used : await measure(prompt, tools, latest);
-      if (cost <= limit) return prompt;
-      const shrink = [dropOldAttachments,
-        ...TOOL_CAPS.map((cap) => (messages) => capToolOutput(messages, cap)),
-        ...ANSWER_CAPS.map((cap) => (messages) => capAnswers(messages, cap)),
-      ];
-      for (const pass of shrink) {
-        pass(prompt.messages);
-        cost = await measure(prompt, tools, latest);
-        if (cost <= limit) break;
-      }
-      return prompt;
+      return { prompt, context: await fitPrompt(prompt, tools, head, goal, context) };
     };
 
     const recordRound = (round) => {
+      const actual = inputTokens(round.usage);
+      if (!signal.aborted && Number.isFinite(actual) && actual > 0 && roundEstimate > 0) {
+        baseline = promptCalibration(roundEstimate, actual, baseline?.scale);
+      }
       const next = {
         ...assistant,
         rounds: [...assistant.rounds, round],
@@ -300,6 +317,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         let tools;
         for (;;) {
           liveChats.reset(run);
+          roundEstimate = undefined;
           const current = workspace.record('chats', run.chatId);
           const promptSource = { ...source, head: current.head, delta: { ...source.delta, passes, recovery } };
           let prompt = await getPrompt(promptSource);
@@ -309,7 +327,12 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
           const all = followingTools && !!source.delta.caps?.tools;
           tools = await getTools(toolNames?.filter(permitted), prompt.configuredTools, all);
           if (all) tools = tools.filter((tool) => permitted(tool.function.name));
-          if (followingTools && !compacted) prompt = await fitContext(prompt, tools, current, prefs, promptSource);
+          let context;
+          if (followingTools && !compacted) ({ prompt, context } = await fitContext(prompt, tools, current, prefs, promptSource));
+          const { raw, ...roundContext } = context ?? estimateContext(prompt, tools);
+          roundEstimate = raw;
+          run.context = roundContext;
+          liveChats.touch(run);
           run.defaultReasoningEffort = prompt.defaultReasoningEffort;
           try {
             await complete(prompt, {

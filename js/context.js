@@ -17,11 +17,12 @@
    Counting/calibration lives in context-tokens.js. Both passes stop as soon as
    the estimate is under the limit. */
 
-import { capsOf, chatHistoryOffset, prov, requestPrefs, running } from './state.js';
+import { capsOf, chatHistoryOffset, prov, requestPrefs, running, serverManagedRun, serverRoundContext } from './state.js';
 import { CPT, anchoredEstimate, armTokens, estimate, primeTokens, reqCacheOf, reqKey, requestTokens } from './context-tokens.js';
 import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput, dropOldAttachments } from './context-history.js';
 import { budget, compact, compactAllowance, compactionInFlight, hasFoldableActiveRounds } from './context-compact.js';
 import { estimateSavedPrompt, useStoredPrompt } from './prompt-source.js';
+import { inputTokens } from './generation-stats.mjs';
 
 export {
   ANSWER_CAPS, KEEP_ATTACHMENTS, TOOL_CAPS,
@@ -75,6 +76,7 @@ function cacheStats(chatId, msgs) {
   return { kept, total: fps.length, reuse: Math.round(chars / CPT) };
 }
 export const ctxStats = (c) => c ? statsByChat.get(c) || emptyStats : last;
+export const resetContextStats = (c) => statsByChat.delete(c);
 const autoCompactAt = new WeakMap();
 const preparedPrompts = new WeakMap();
 
@@ -206,17 +208,36 @@ export const isOverflow = (err) => /context|too long|maximum context|n_ctx|token
 // any stripping. Exact when the provider's own count for this very request is
 // already cached (async refresh or a measured round), the calibrated estimate
 // otherwise. Falls back to the last real request when there is no chat yet.
+export function lastHostedPrompt(c) {
+  const assistant = c?.messages?.findLast((m) => m.role === 'assistant');
+  if (!assistant?.serverRunIds?.length) return null;
+  return inputTokens(assistant.rounds?.findLast(({ usage }) => inputTokens(usage) != null)?.usage) ?? null;
+}
+
 export function peek(c, p = prov(c), tools = []) {
   const b = budget(p, capsOf(p), c);
   // mid-run the meter describes the request in flight, growing with its output
   const stats = statsByChat.get(c) || emptyStats;
   const msg = c?.messages?.at(-1);
+  if (serverManagedRun(c?.id)) {
+    const round = serverRoundContext(c.id, msg?.id);
+    const exactInput = inputTokens(round?.usage) ?? (round?.context?.exact ? round.context.used : null);
+    const used = exactInput ?? round?.context?.used;
+    if (used == null) return { ...emptyStats, ...b, live: true, pending: true, compacting: round?.compacting };
+    return {
+      ...emptyStats, ...b, used, exact: exactInput != null,
+      live: true, hosted: true, compacting: round?.compacting,
+      pct: contextPercent(used, b.window),
+    };
+  }
   if (running(c?.id) && msg?.role === 'assistant' && stats.liveStart && stats.liveStart.id === msg.id) return liveTokens(msg, stats);
   const msgs = c ? buildMessages(c, p) : null;
   const exact = msgs ? reqCacheOf().get(reqKey(msgs, tools, p)) : undefined;
   const used = c ? (exact ?? anchoredEstimate(estimate(msgs, tools, p), c.id)) : 0;
-  return { ...stats, used, exact: exact != null, window: b.window, limit: b.limit, pct: b.window ? Math.min(100, Math.round((used / b.window) * 100)) : 0 };
+  return { ...stats, used, exact: exact != null, window: b.window, limit: b.limit, pct: contextPercent(used, b.window) };
 }
+
+const contextPercent = (used, window) => window ? Math.min(100, Math.round(used / window * 100)) : 0;
 
 /* ----------------------------- the live lane -----------------------------
    While a round streams, the meter shows that round's measured prompt plus the

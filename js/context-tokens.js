@@ -1,4 +1,4 @@
-import { estimatePrompt, CPT, IMAGE_TOKENS } from './prompt-estimate.mjs';
+import { estimatePrompt, estimateFromCalibration, promptCalibration, CPT, IMAGE_TOKENS } from './prompt-estimate.mjs';
 import { modelImageLimit } from './prompt-data.mjs';
 export { CPT, MSG_OVERHEAD, IMAGE_TOKENS, AUDIO_BYTES_PER_TOKEN, TOOL_CALL_OVERHEAD } from './prompt-estimate.mjs';
 /* Exact tokens — counting what a request costs, and calibrating the guess.
@@ -387,7 +387,6 @@ export function estimate(messages, tools, p) {
    definitions, mmproj image cost) and the run dies on a window the UI said
    was fine. */
 const calibrations = new Map();
-const SCALE_MIN = 0.5, SCALE_MAX = 3, SCALE_EMA = 0.35;
 /* Server-anchored baseline: after each completion we know the exact prompt cost
    the server processed. Instead of estimating the whole request from scratch,
    we anchor to that number and only estimate the delta (new messages since).
@@ -395,13 +394,13 @@ const SCALE_MIN = 0.5, SCALE_MAX = 3, SCALE_EMA = 0.35;
    changes between rounds. */
 export function calibrate(rawEstimate, actual, chatId = '') {
   const est = Number(rawEstimate), act = Number(actual);
-  const ratio = Number.isFinite(est) && est > 0 && Number.isFinite(act) && act > 0 ? act / est : 0;
   const scale = scaleFactor(chatId);
-  const next = ratio > 0 ? Math.min(SCALE_MAX, Math.max(SCALE_MIN, scale + SCALE_EMA * (ratio - scale))) : scale;
   if (Number.isFinite(act) && act > 0) {
-    calibrations.set(chatId, { actual: act, estimate: Number.isFinite(est) && est > 0 ? est : 0, scale: next });
+    const baseline = promptCalibration(Number.isFinite(est) && est > 0 ? est : 0, act, scale);
+    calibrations.set(chatId, baseline);
+    return baseline.scale;
   }
-  return next;
+  return scale;
 }
 export const scaleFactor = (chatId = '') => calibrations.get(chatId)?.scale || 1;
 /* Apply the calibrated scale to a raw estimate. */
@@ -412,9 +411,5 @@ export function scaledEstimate(raw, chatId) {
    completion is estimated. A request far below its chat's anchor (after a
    rewind or compact) uses the scaled estimate until the next completion. */
 export function anchoredEstimate(raw, chatId = '') {
-  const base = calibrations.get(chatId);
-  if (base?.estimate > 0 && raw >= base.estimate * 0.5) {
-    return Math.max(0, base.actual + scaledEstimate(raw - base.estimate, chatId));
-  }
-  return scaledEstimate(raw, chatId);
+  return estimateFromCalibration(raw, calibrations.get(chatId));
 }

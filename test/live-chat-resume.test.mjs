@@ -9,15 +9,50 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import WebSocket from 'ws';
 import { agentFor, normalizeAgentSettings } from '../js/agents.mjs';
+import { SUMMARIZE_NUDGE } from '../js/prompt-data.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'aiui-live-chat-'));
 const provider = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const request = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+  const compactTest = request.messages?.some(({ content }) => content === 'Exercise hosted auto-compact.');
   if (!request.stream) {
+    if (compactTest && request.messages.at(-1).content === SUMMARIZE_NUDGE) {
+      await compactSummaryReady;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'Saved hosted handoff.' } }] }));
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: 'Test chat' } }] }));
+    return;
+  }
+  if (compactTest) {
+    compactGenerations++;
+    if (compactGenerations === 4) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'Continued compacted work.' } }] }) + '\n\n');
+      await continuedRoundReady;
+      res.end('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 4300, completion_tokens: 10 } }) + '\n\ndata: [DONE]\n\n');
+      return;
+    }
+    const delta = compactGenerations <= 2
+      ? { tool_calls: [{ index: 0, id: 'call_compact_' + compactGenerations, function: {
+        name: 'canvas__create', arguments: '{"content":"# Compact test"}',
+      } }] }
+      : { content: 'Hosted compaction complete.' };
+    if (compactGenerations === 3) {
+      const results = request.messages.filter(({ role }) => role === 'tool').map(({ tool_call_id }) => tool_call_id);
+      replayedCompactSummary = request.messages.some(({ content }) => typeof content === 'string' && content.includes('Saved hosted handoff.'))
+        && results.includes('call_compact_2') && !results.includes('call_compact_1');
+    }
+    const events = [
+      { choices: [{ delta }] },
+      { choices: [], usage: { prompt_tokens: compactGenerations <= 2 ? 29000 : 4000, completion_tokens: 10 } },
+    ];
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n');
     return;
   }
   const lastUser = request.messages?.findLast((message) => message.role === 'user');
@@ -58,6 +93,7 @@ const provider = createServer(async (req, res) => {
   send({ content: 'First phrase. ' });
   await secondPhrase;
   send({ content: 'Second phrase. ' });
+  res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 321, completion_tokens: 14 } }) + '\n\n');
   markSecondWritten();
   await finalPhrase;
   send({ content: 'Final phrase.' });
@@ -67,8 +103,12 @@ const { promise: secondPhrase, resolve: releaseSecond } = Promise.withResolvers(
 const { promise: secondWritten, resolve: markSecondWritten } = Promise.withResolvers();
 const { promise: finalPhrase, resolve: releaseFinal } = Promise.withResolvers();
 const { promise: canvasToolReady, resolve: releaseCanvasTool } = Promise.withResolvers();
+const { promise: compactSummaryReady, resolve: releaseCompactSummary } = Promise.withResolvers();
+const { promise: continuedRoundReady, resolve: releaseContinuedRound } = Promise.withResolvers();
 let generations = 0;
 let canvasGenerations = 0;
+let compactGenerations = 0;
+let replayedCompactSummary = false;
 let app, browser;
 
 try {
@@ -77,6 +117,7 @@ try {
   const providerPath = join(dir, 'providers.json');
   writeFileSync(providerPath, JSON.stringify({ active: 'mock', providers: [{
     id: 'mock', name: 'Test', preset: 'custom', model: 'mock', supportsTools: true,
+    models: [{ id: 'mock', meta: { context_length: 32768 } }],
     baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1',
   }] }));
   app = spawn(process.execPath, ['server.js'], {
@@ -129,6 +170,8 @@ try {
   await owner.locator('#input').fill('Keep this running.');
   await owner.locator('#btnSend').click();
   await owner.getByText('First phrase.').waitFor();
+  const ownerContext = await owner.locator('#tokenHint').getAttribute('title');
+  assert.match(ownerContext, /^\d+ tokens estimated for the current prompt,/);
   await waiting.bringToFront();
   await waiting.getByRole('button', { name: /^Open running chat: Keep this running/ }).click();
   await waiting.locator('#thread').getByText('Keep this running.', { exact: true }).waitFor();
@@ -144,6 +187,7 @@ try {
   await duplicate.goto(owner.url());
   await duplicate.getByText('First phrase.').waitFor();
   assert.equal(await duplicate.locator('#btnSend').isDisabled(), true);
+  assert.equal(await duplicate.locator('#tokenHint').getAttribute('title'), ownerContext);
   const chatUrl = owner.url();
   await owner.close();
   await duplicate.close();
@@ -190,6 +234,7 @@ try {
   await secondWritten;
   await session.setOffline(false);
   await reopened.getByText('First phrase. Second phrase.').waitFor();
+  await reopened.waitForFunction(() => document.querySelector('#tokenHint').title.startsWith('321 tokens counted exactly for the current prompt'));
   assert.equal(liveSockets.length, 2, 'network recovery reconnects the socket and restores current progress');
   assert.equal(await reopened.evaluate(() => window.firstRunNodes.every(
     ([selector, node]) => node?.isConnected && node === document.querySelector(selector)
@@ -203,12 +248,32 @@ try {
   releaseFinal();
   await reopened.getByText('First phrase. Second phrase. Final phrase.').waitFor();
   await reopened.waitForFunction(() => !document.querySelector('#btnSend').disabled);
+  const completedContext = await reopened.locator('#tokenHint').getAttribute('title');
+  assert.match(completedContext, /^\d+ tokens estimated for the next request before trimming/);
+  assert.match(completedContext, /Last prompt sent: 321 tokens/);
+  console.log('PASS  Hosted round context matches across tabs and follows provider usage after reconnect');
   assert.equal(await isOpen(), false, 'finishing closes the live run fold');
   await reopened.reload();
   await reopened.getByText('First phrase. Second phrase. Final phrase.').waitFor();
   await historyOnly.bringToFront();
   await historyOnly.getByText('First phrase. Second phrase. Final phrase.').waitFor();
   assert.equal(generations, 1);
+  const compactPage = await session.newPage();
+  await compactPage.goto(origin);
+  await compactPage.waitForFunction(() => document.querySelector('#modelLabel').textContent === 'Mock');
+  await compactPage.locator('#input').fill('Exercise hosted auto-compact.');
+  await compactPage.locator('#btnSend').click();
+  await compactPage.locator('#tokenHint').getByText('Compacting context…', { exact: false }).waitFor();
+  releaseCompactSummary();
+  await compactPage.getByText('Hosted compaction complete.').waitFor();
+  assert.equal(replayedCompactSummary, true, 'the next provider request replaces the old tool result with the handoff and retains the newest result');
+  await compactPage.getByRole('button', { name: 'Continue', exact: true }).click();
+  await compactPage.getByText('Continued compacted work.').waitFor();
+  assert.match(await compactPage.locator('#tokenHint').getAttribute('title'), /^\d+ tokens estimated for the current prompt,/);
+  releaseContinuedRound();
+  await compactPage.waitForFunction(() => document.querySelector('#tokenHint').title.includes('Last prompt sent: 4,300 tokens'));
+  await compactPage.close();
+  console.log('PASS  Hosted auto-compact follows measured usage without a provider tokenizer and shows progress');
   // Close every viewer before the model emits the canvas call. The server
   // must write the canvas, run the next model round, and save the answer.
   await reopened.close();
@@ -295,6 +360,8 @@ try {
   releaseSecond();
   releaseFinal();
   releaseCanvasTool();
+  releaseCompactSummary();
+  releaseContinuedRound();
   await browser?.close();
   provider.close();
   if (app?.exitCode === null) {
