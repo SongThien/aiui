@@ -29,6 +29,14 @@ import { applyToolCompaction, planToolCompaction } from '../js/compaction-policy
   assert.deepEqual(replayImages(true), [images[0], images[2]]);
   assert.deepEqual(replayImages(false), []);
   assert.equal(assistant.rounds.length, 3, 'old images remain available to the chat UI');
+  const caps = { vision: true, tools: true };
+  const previous = replayChat(chat, prefs, caps);
+  chat.messages.push({ role: 'user', content: 'Compare these ten images', files: Array.from({ length: 10 }, (_, i) => ({
+    kind: 'image', mediaId: i ? `new_${i}` : 'keep',
+  })) });
+  const next = replayChat(chat, prefs, caps);
+  assert.deepEqual(next.slice(0, -1), previous, 'appending images keeps the compacted prompt prefix intact');
+  assert.equal(next.at(-1).content.filter(({ type }) => type === 'image_url').length, 10);
   console.log('PASS  Compaction reattaches only images referenced by the replay');
 }
 

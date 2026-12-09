@@ -158,27 +158,7 @@ export function replayChat(c, prefs, caps) {
   return out;
 }
 
-function restoreReferencedImages(messages, chat) {
-  const mentioned = new Set();
-  const attached = new Set();
-  for (const { content, tool_calls: calls } of messages) {
-    const texts = typeof content === 'string' ? [content] : [];
-    if (Array.isArray(content)) {
-      for (const part of content) {
-        if (part.type === 'image_url') attached.add(part.image_url.url);
-        else if (part.type === 'text') texts.push(part.text);
-      }
-    }
-    for (const call of calls || []) texts.push(call.function.arguments);
-    for (const text of texts) {
-      if (!text?.includes('aiui-media://')) continue;
-      for (const [url] of text.matchAll(/aiui-media:\/\/[\w-]+/g)) mentioned.add(url);
-    }
-  }
-  for (const url of attached) mentioned.delete(url);
-  if (!mentioned.size) return;
-
-  // Only reattach images that the original chat made available to the model.
+function storedImageUrls(chat) {
   const images = new Map();
   for (const m of chat.messages) {
     for (const file of m.files || []) {
@@ -196,20 +176,47 @@ function restoreReferencedImages(messages, chat) {
       }
     }
   }
-  const parts = [];
-  for (const ref of mentioned) {
-    const url = images.get(ref);
-    if (!url || attached.has(url)) continue;
-    parts.push({ type: 'text', text: ref }, { type: 'image_url', image_url: { url } });
-    attached.add(url);
+  return images;
+}
+
+function restoreReferencedImages(messages, chat) {
+  const attached = new Set();
+  const additions = new Map();
+  let images;
+  let user = null;
+  for (const message of messages) {
+    const { content, tool_calls: calls } = message;
+    if (message.role === 'user') user = message;
+    const texts = typeof content === 'string' ? [content] : [];
+    if (Array.isArray(content)) {
+      for (const part of content) {
+        if (part.type === 'image_url') attached.add(part.image_url.url);
+        else if (part.type === 'text') texts.push(part.text);
+      }
+    }
+    for (const call of calls || []) texts.push(call.function.arguments);
+    for (const text of texts) {
+      if (!text?.includes('aiui-media://')) continue;
+      for (const [ref] of text.matchAll(/aiui-media:\/\/[\w-]+/g)) {
+        if (attached.has(ref)) continue;
+        const url = (images ??= storedImageUrls(chat)).get(ref);
+        if (!url || attached.has(url)) continue;
+        // Anchor an image to the turn that first references it. A new user
+        // message must not move an image out of an already replayed turn.
+        if (!additions.has(user)) additions.set(user, []);
+        additions.get(user).push({ type: 'text', text: ref }, { type: 'image_url', image_url: { url } });
+        attached.add(url);
+      }
+    }
   }
-  if (!parts.length) return;
-  const user = messages.findLast((m) => m.role === 'user');
-  if (user) {
-    const content = Array.isArray(user.content) ? user.content : [{ type: 'text', text: user.content }];
-    user.content = [...content, ...parts];
-  } else {
-    messages.push({ role: 'user', content: parts });
+  for (const [anchor, parts] of additions) {
+    if (anchor) {
+      const content = Array.isArray(anchor.content) ? anchor.content : [{ type: 'text', text: anchor.content }];
+      anchor.content = [...content, ...parts];
+    } else {
+      const firstTurn = messages.findIndex((m) => m.role !== 'system');
+      messages.splice(firstTurn < 0 ? messages.length : firstTurn, 0, { role: 'user', content: parts });
+    }
   }
 }
 
