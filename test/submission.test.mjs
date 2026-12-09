@@ -110,7 +110,6 @@ try {
   await page.locator('#settings [data-tab=general]').click();
   assert.equal(await page.locator('#compactMode').inputValue(), 'background');
   await page.locator('#compactMode').selectOption('submit');
-  await page.locator('#stripSummaryTokens').fill('640');
   await page.locator('#settings [data-tab=agent]').click();
   await page.locator('#agenticTurns').fill('1');
   await page.locator('#agenticTurns').press('Tab');
@@ -337,6 +336,7 @@ try {
     const { settings } = await import('/js/state.js');
     settings.contextWindow = 2400;
     settings.compactMode = 'strip';
+    settings.stripSummaryTokens = 640;
     settings.samplingMode = 'provider';
     const turn = (key, length) => [
       { id: 'u-' + key, role: 'user', content: 'fact-' + key + ' ' + 'detail '.repeat(length) },
@@ -355,8 +355,7 @@ try {
   assert.ok(rolling.second.some(message => message.role === 'user' && message.content.startsWith('fact-LATEST')));
   assert.ok(rolling.ids.includes('u-FIRST') && rolling.ids.includes('u-THIRD'));
   const updates = requests.filter(({ messages }) => messages[0]?.content?.startsWith('Update the running summary'));
-  assert.equal(updates.length, 2);
-  assert.ok(updates.every(request => request.max_tokens === 640));
+  assert.deepEqual(updates.map(request => request.max_tokens), [640, 640]);
   assert.match(updates[1].messages[1].content, /Previous summary:\n.*fact-FIRST.*Newly stripped turns:.*fact-THIRD/s);
   await page.evaluate(async () => {
     const { chat } = await import('/js/state.js');

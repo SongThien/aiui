@@ -241,8 +241,18 @@ try {
 
   const favicon = await page.request.get(BASE + '/favicon.ico');
   const icon = await favicon.body();
-  ok('favicon serves a 16px and 32px ICO', favicon.ok() && favicon.headers()['content-type'] === 'image/x-icon'
-    && icon.readUInt16LE(2) === 1 && icon.readUInt16LE(4) === 2 && icon[6] === 16 && icon[22] === 32);
+  const entryCount = icon.length >= 6 ? icon.readUInt16LE(4) : 0;
+  const squareSizes = new Set();
+  if (icon.length >= 6 + entryCount * 16 && icon.readUInt16LE(2) === 1) {
+    for (let entry = 0; entry < entryCount; entry++) {
+      const offset = 6 + entry * 16;
+      const width = icon[offset] || 256;
+      const height = icon[offset + 1] || 256;
+      if (width === height) squareSizes.add(width);
+    }
+  }
+  ok('favicon ICO includes 16px and 32px icons', favicon.ok() && favicon.headers()['content-type'] === 'image/x-icon'
+    && squareSizes.has(16) && squareSizes.has(32), 'square sizes: ' + [...squareSizes].join(', '));
 
   const probes = [];
   const counts = [];

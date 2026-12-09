@@ -12,6 +12,7 @@ import { api, serverMode } from './server-api.js';
 import { flushAlarmChanges, refreshServerAlarms } from './alarm-store.js';
 import { flushServerChats } from './state.js';
 import { runInjected, turnInFlight } from './chat.js';
+import { contextFor } from './context.js';
 import { busy, chat, chats, prov, saveChats, settings, startChat } from './state.js';
 import { renderChatList, renderThread } from './render.js';
 import { $, esc, notify, toast, uid } from './util.js';
@@ -422,7 +423,7 @@ export async function runAlarmNow(ref, opts = {}) {
       renderChatList();
     }
     const now = Date.now();
-    target.messages.push({ id: uid(), role: 'assistant', content: a.message, ts: now, files: [], alarm: a.name });
+    contextFor(target).appendMessage({ id: uid(), role: 'assistant', content: a.message, ts: now, files: [], alarm: a.name });
     saveChats();
     if (chat()?.id === target.id) renderThread();
     notify(a.message, 'hint', { id: 'reminder-' + a.id, title: a.name });
@@ -543,7 +544,7 @@ async function fireInto(a, check, target) {
       rounds: [{ text: '', think: '', field: undefined, calls, usage: null, ms: 0 }],
       ts: Date.now(), alarm: a.name,
     };
-    c.messages.push(msg);
+    contextFor(c).appendMessage(msg);
     if (c.title === 'New chat') {
       c.title = `${a.name} (${a.everyMs % 60000 === 0 ? a.everyMs / 60000 + 'm' : Math.round(a.everyMs / 1000) + 's'})`;
       if (chat() === c) $('chatTitle').value = c.title;

@@ -2,6 +2,7 @@
 import { busy, chat, load, saveChats, settings } from './state.js';
 import { canvasDocGet, canvasDocPut, canvasPin, canvasRevertTo, canvasRevisionGet, canvasSnap, canvasVerIndex, canvasVerRestore } from './canvas-store.js';
 import { headers, run } from './chat.js';
+import { contextFor } from './context.js';
 import { consoleCaptureBootstrap, foreignSvg, liveCaptureBootstrap, rasterFromSvg, rasterizeCanvas, rasterSurface, snapshotBootstrap } from './mcp.js';
 import { recordCanvasVideo } from './canvas-video.js';
 import { $, dismiss, esc, md, notify, toast, uid } from './util.js';
@@ -1253,7 +1254,7 @@ function logCanvasEdit(before, after) {
     last.canvasDiff = ops.slice(0, 400);
     last.ts = Date.now();
   } else {
-    c.messages.push({ id: uid(), role: 'user', canvasEdit: true, ts: Date.now(), content,
+    contextFor(c).appendMessage({ id: uid(), role: 'user', canvasEdit: true, ts: Date.now(), content,
       canvasDiff: ops.slice(0, 400), canvasBefore: before.length <= 200000 ? before : null });
   }
   saveChats();

@@ -16,7 +16,7 @@ import { providerFetch } from './provider-delta.js';
 import { flushServerChats, hasToolApproval, refreshAgentSettings, saveToolApproval } from './state.js';
 import { api, serverMode } from './server-api.js';
 import { allowSubmission, internalCall, internalPrefix, readSubmission, submissionReminder, submissionTool } from './submission.mjs';
-import { askOnce, calibrate, compact, ctxStats, isOverflow, prefetchChat, prepareMessages, resetContextStats } from './context.js';
+import { askOnce, calibrate, contextFor, ctxStats, isOverflow, prefetchChat, resetContextStats } from './context.js';
 import { readGenerationUsage, sumGenerationUsage } from './generation-stats.mjs';
 import { onSync, post, syncSupported } from './sync.js';
 
@@ -276,7 +276,7 @@ async function deliver(c, user) {
   // tool — b64(aiui-media://…) in its arguments — the same way it can for tool
   // results. Storing never blocks the send; a part that does not fit (or plain
   // text) simply gets no link, and the inline parts go out unchanged.
-  c.messages.push(user);
+  contextFor(c).appendMessage(user);
   let fallback = null;
   if (c.title === 'New chat') {
     c.title = (user.content || 'Attachments').slice(0, 46); // stands in until a model title lands
@@ -468,6 +468,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     c.modelId = p.model || '';
   }
   const caps = capsOf(p);
+  const context = contextFor(c);
   const prefs = snapshotRequestPrefs(c);
   const submit = prefs.compactMode === 'submit' && caps.tools;
   const currentTools = () => {
@@ -483,6 +484,10 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
   const reasoning = reasoningOf(c);
   const defaultReasoningEffort = reasoning.effort ? undefined : reasoning.defaultEffort || undefined;
   const sampling = samplingOptions(prefs, reasoning, (message) => toast(message, 'err', 6000));
+  const requestTools = () => {
+    const tools = currentTools();
+    return tools.length || agentPrefs(settings, c).agentTools ? tools : sampling.tools || tools;
+  };
   const agentId = prefs.agentId || '';
   let maxRounds = prefs.unlimitedTurns || noRoundLimit.get(c) === agentId ? Infinity : toolRoundLimit(prefs.agenticTurns);
   let rounds = 0;
@@ -531,7 +536,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       dismiss('rounds');
     } else {
       a = { id: uid(), role: 'assistant', content: '', thinking: '', files: [], toolCalls: [], rounds: [], ts: Date.now() };
-      c.messages.push(a);
+      context.appendMessage(a);
     }
     // File the canvas away as it stands before this turn can touch it, under this
     // turn's id: editing back to here, or Regenerating, puts it back to this point.
@@ -540,9 +545,8 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     signal.throwIfAborted();
     if (await supportsHostedTurns(signal)) {
       if (caps.tools) await Promise.all([waitForMcp(), refreshAgentSettings()]);
-      const tools = currentTools();
-      const messages = await prepareMessages(c, { p, caps, tools, signal, rewound });
-      const body = { stream: true, messages, tools: tools.length ? tools : sampling.tools };
+      const { messages, tools } = await context.prepareRequest({ p, caps, tools: requestTools(), signal, rewound });
+      const body = { stream: true, messages, tools: tools.length ? tools : undefined };
       if (settings.showStats || settings.showTurnStats) body.stream_options = { include_usage: true };
       const profile = agentPrefs(settings, c);
       const approvals = profile.approvalTools.filter((name) => hasToolApproval(c.id, profile.agentId, name));
@@ -594,7 +598,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     while (rounds < maxRounds) {
       if (caps.tools) await Promise.all([waitForMcp(), refreshAgentSettings()]);
       signal.throwIfAborted();
-      const tools = currentTools();
+      let tools = requestTools();
       rounds++;
       const start = a.content.length;
       const thinkStart = a.thinking.length;
@@ -603,11 +607,11 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       a._liveCalls = []; // the calls of the round in flight, carried in progress posts
       const submission = submit ? { draft: '' } : null;
       const recovery = extraMessages.length > 0;
-      const prepare = async (previous) => {
-        const messages = await prepareMessages(c, { p, caps, tools, extraMessages, previous, signal, rewound });
+      const prepare = async (tools, previous) => {
+        const prepared = await context.prepareRequest({ p, caps, tools, extraMessages, previous, signal, rewound });
         rewound = false;
         view.updateSummaryBadge(prefs.compactMode);
-        return messages;
+        return { messages: prepared.messages, tools: prepared.tools.length ? prepared.tools : undefined };
       };
 
       // the context manager runs every round: tool output grows the request
@@ -615,7 +619,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         stream: true,
         ...sampling,
         model: p.model || undefined,
-        messages: await prepare(recovery ? previousMessages : undefined),
+        ...await prepare(tools, recovery ? previousMessages : undefined),
       };
       signal.throwIfAborted();
       if (a.rounds.length && steeringReady(c)) {
@@ -632,18 +636,22 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         let compacted = false;
         rUsage = null; rMs = 0;
         for (;;) {
+          let requested = false;
           try {
-            // Settings may have changed while preparing this round or waiting to retry.
+            // Tool changes must pass the gate with the exact definitions sent.
             if (caps.tools) await Promise.all([waitForMcp(), refreshAgentSettings()]);
             signal.throwIfAborted();
-            const latestTools = currentTools();
-            if (latestTools.length) body.tools = latestTools;
-            else if (agentPrefs(settings, c).agentTools || !sampling.tools) delete body.tools;
-            else body.tools = sampling.tools;
+            const latestTools = requestTools();
+            if (latestTools.length !== tools.length || latestTools.some((tool, i) =>
+              tool !== tools[i] && JSON.stringify(tool) !== JSON.stringify(tools[i]))) {
+              tools = latestTools;
+              Object.assign(body, await prepare(tools, recovery ? body.messages : undefined));
+            }
             const t0 = Date.now();
             if (submission) submission.draft = '';
             view.startRoundStats(t0);
             try {
+              requested = true;
               toolCalls = await streamCompletion(body, a, view, signal, p, c.id, report, prefs.noReasoning, submission);
               rMs = Date.now() - t0;
               rUsage = a._usage || null;
@@ -667,9 +675,9 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
           } catch (err) {
             if (err.name === 'AbortError') throw err;
             // The provider refused the prompt as too long: compact hard and retry once.
-            if (!compacted && isOverflow(err) && (await compact(c, p, { force: true, tools, activeTurn: true, signal }))) {
+            if (requested && !compacted && isOverflow(err) && await context.recoverOverflow({ p, tools, signal })) {
               compacted = true;
-              body.messages = await prepare();
+              Object.assign(body, await prepare(tools));
               if (chat() === c) renderHints();
               continue;
             }
@@ -693,7 +701,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         if (err.name === 'AbortError') {
           // keep whatever the interrupted round had streamed, in order
           if (a.content.slice(start).trim() || a.thinking.slice(thinkStart).trim()) {
-            a.rounds.push({ text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs });
+            context.appendAssistantRound(a, { text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs });
           }
           if (chat()?.id === c.id) loadCanvas({ silent: true }).catch(() => {});
           dismiss(turnNotice);
@@ -703,7 +711,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         notify(String(err?.message || err), 'err', { id: turnNotice, title: `Turn failed in ${c.title}` });
         // keep whatever the failed round had streamed, in order
         if (a.content.slice(start).trim() || a.thinking.slice(thinkStart).trim()) {
-          a.rounds.push({ text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs });
+          context.appendAssistantRound(a, { text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs });
         }
         break;
       }
@@ -723,7 +731,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
           view.stream();
         } else if (!toolCalls.length) {
           unsubmittedThinking = a.thinking.slice(thinkStart);
-          a.rounds.push({ text: '', think: '', field: a.thinkField, calls: [], usage: rUsage, ms: rMs });
+          context.appendAssistantRound(a, { text: '', think: '', field: a.thinkField, calls: [], usage: rUsage, ms: rMs });
           a._liveCalls = [];
           if (steeringReady(c)) {
             a.rounds.at(-1).think = unsubmittedThinking;
@@ -751,8 +759,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       if (toolCalls.length) {
         await refreshAgentSettings();
         signal.throwIfAborted();
-        a.rounds.push({ text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: toolCalls, usage: rUsage, ms: rMs });
-        a.toolCalls = [...a.toolCalls, ...toolCalls];
+        context.appendAssistantRound(a, { text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: toolCalls, usage: rUsage, ms: rMs });
         // the calls are part of the finished round now; each result fills into
         // the same objects, so every later progress post carries them
         a._liveCalls = [];
@@ -815,12 +822,9 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
             res = await waitForTool(callTool(tc, signal, c.id, { assistantId: a.id, callId: tc.id, turn: rounds }), signal);
             signal.throwIfAborted();
           }
-          tc.result = res.content;
-          tc.isError = res.isError;
-          if (res.images?.length) tc.images = res.images;
           // metadata only — the bytes live in the media store, so the chat record
           // and every copy of it (cross-tab report, context, export) stay small
-          if (res.media?.length) tc.media = res.media;
+          context.recordToolResult(tc, res);
           cards[i].set(res);
           report();
         };
@@ -834,7 +838,11 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
           if (err.name !== 'AbortError') throw err;
           // whatever never came back is marked stopped, not left "running" forever
           toolCalls.forEach((tc, i) => {
-            if (tc.result == null) { tc.isError = true; tc.result = 'Stopped.'; cards[i].set({ content: 'Stopped.', isError: true }); }
+            if (tc.result == null) {
+              const result = { content: 'Stopped.', isError: true };
+              context.recordToolResult(tc, result);
+              cards[i].set(result);
+            }
           });
           throw err;
         } finally {
@@ -874,7 +882,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         }
         continue; // loop again so the model can use the tool output
       }
-      a.rounds.push({ text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs });
+      context.appendAssistantRound(a, { text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs });
       a._liveCalls = [];
       report(true);
       dismiss(turnNotice);

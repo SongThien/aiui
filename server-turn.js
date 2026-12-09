@@ -194,157 +194,53 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
   async function generate(run, input) {
     const { toolRoundLimit } = await import('./js/agents.mjs');
     const { internalCall, readSubmission } = await import('./js/submission.mjs');
-    const { inputTokens, readGenerationUsage, sumGenerationUsage } = await import('./js/generation-stats.mjs');
-    const { TOOL_CAPS, ANSWER_CAPS } = await import('./js/prompt-data.mjs');
+    const { readGenerationUsage } = await import('./js/generation-stats.mjs');
+    const { HostedContextManager } = await import('./js/server-context.mjs');
     run.readUsage = readGenerationUsage;
     const { source, request, toolNames } = input;
     const signal = run.controller.signal;
     const assistant = run.assistant;
+    const context = new HostedContextManager({
+      run, source, toolNames, prefsFor, getPrompt, getTools, providerMessages, readPromptJson,
+      record: () => workspace.record('chats', run.chatId),
+      checkpoint: (message) => checkpoint(run, message),
+      publish: () => liveChats.touch(run),
+    });
+    const recordRound = (round) => {
+      context.appendAssistantRound(round);
+      liveChats.reset(run);
+    };
     let limit = run.prefs.unlimitedTurns || input.unlimited === true ? Infinity : toolRoundLimit(run.prefs.agenticTurns);
     let rounds = 0;
     let reminders = 0;
     let recovery = source.delta.recovery;
     let recoveryThinking = '';
-    let passes = source.delta.passes || [];
     let inProgress;
-    let followingTools = false;
-    let supportsCount = true;
-    let baseline;
-    let roundEstimate;
-    const { estimatePrompt, estimateFromCalibration, promptCalibration } = await import('./js/prompt-estimate.mjs');
-    const { dropOldAttachments, capToolOutput, capAnswers } = await import('./js/prompt-data.mjs');
-    const { applyToolCompaction, contextBudget, planToolCompaction } = await import('./js/compaction-policy.mjs');
-    const shrink = [
-      dropOldAttachments,
-      ...TOOL_CAPS.map((cap) => (messages) => capToolOutput(messages, cap)),
-      ...ANSWER_CAPS.map((cap) => (messages) => capAnswers(messages, cap)),
-    ];
-
-    const estimateContext = (prompt, tools) => {
-      const raw = estimatePrompt(prompt.messages, tools);
-      return { used: estimateFromCalibration(raw, baseline), raw, exact: false };
-    };
-
-    const measure = async (prompt, tools, head) => {
-      if (supportsCount) {
-        const target = new URL(prompt.target);
-        target.pathname += '/input_tokens';
-        const countPrompt = await getPrompt({ ...source, head }, target.href);
-        const j = await readPromptJson(countPrompt, providerMessages(prompt.messages), signal, 3500, tools);
-        const count = Number(j?.input_tokens ?? j?.count);
-        if (Number.isFinite(count) && count > 0) return { used: count, exact: true };
-        supportsCount = false;
-      }
-      return estimateContext(prompt, tools);
-    };
-
-    const fitPrompt = async (prompt, tools, head, limit, context) => {
-      context ??= await measure(prompt, tools, head);
-      for (const pass of shrink) {
-        if (context.used <= limit) break;
-        pass(prompt.messages);
-        context = await measure(prompt, tools, head);
-      }
-      return context;
-    };
-
-    const summarize = async ({ from, upto }, head, limit) => {
-      run.compacting = true;
-      liveChats.touch(run);
-      try {
-        const prompt = await getPrompt({ ...source, head, delta: {
-          ...source.delta, kind: 'summary', assistantId: assistant.id, from, upto, passes: [],
-        } });
-        const context = await fitPrompt(prompt, undefined, head, limit);
-        if (context.used > limit) return null;
-        const answer = await readPromptJson(prompt, providerMessages(prompt.messages), signal, 300000);
-        return answer?.choices?.[0]?.message?.content?.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-      } finally {
-        run.compacting = false;
-        liveChats.touch(run);
-      }
-    };
-
-    const fitContext = async (prompt, tools, current, prefs, promptSource) => {
-      const { window, limit, threshold, target } = contextBudget(prefs, source.delta.caps?.ctx);
-      if (!window) return { prompt };
-      let head = current.head;
-      let context = await measure(prompt, tools, head);
-      let goal = limit;
-      const plan = prefs.autoCompact !== false && context.used >= threshold && !recovery
-        ? planToolCompaction(assistant, prefs) : null;
-      if (plan) {
-        const text = plan.kind === 'summary' ? await summarize(plan, head, Math.min(limit, Math.floor(window * 0.8))) : null;
-        if (plan.kind !== 'summary' || text) {
-          const next = { ...assistant };
-          applyToolCompaction(next, plan, text);
-          checkpoint(run, next);
-          applyToolCompaction(assistant, plan, text);
-          head = workspace.record('chats', run.chatId).head;
-          prompt = await getPrompt({ ...promptSource, head });
-          context = undefined;
-          goal = target;
-        }
-      }
-      return { prompt, context: await fitPrompt(prompt, tools, head, goal, context) };
-    };
-
-    const recordRound = (round) => {
-      const actual = inputTokens(round.usage);
-      if (!signal.aborted && Number.isFinite(actual) && actual > 0 && roundEstimate > 0) {
-        baseline = promptCalibration(roundEstimate, actual, baseline?.scale);
-      }
-      const next = {
-        ...assistant,
-        rounds: [...assistant.rounds, round],
-        content: assistant.content + round.text,
-        thinking: assistant.thinking + round.think,
-        thinkField: round.field || assistant.thinkField,
-        toolCalls: [...assistant.toolCalls, ...round.calls],
-        usage: sumGenerationUsage(assistant.usage, round.usage),
-        ms: (assistant.ms || 0) + round.ms,
-      };
-      checkpoint(run, next);
-      Object.assign(assistant, next);
-      liveChats.reset(run);
-    };
     try {
       while (!run.steered || !run.round) {
         signal.throwIfAborted();
         run.round = rounds + 1;
         let drops = 0;
-        let compacted = false;
+        let retryingOverflow = false;
         let tools;
         for (;;) {
           liveChats.reset(run);
-          roundEstimate = undefined;
-          const current = workspace.record('chats', run.chatId);
-          const promptSource = { ...source, head: current.head, delta: { ...source.delta, passes, recovery } };
-          let prompt = await getPrompt(promptSource);
-          const prefs = await prefsFor(current.value);
-          const permitted = (name) => internalCall(name) ? run.submit
-            : (prefs.agentTools ? prefs.agentTools.includes(name) : !prefs.disabledTools.includes(name));
-          const all = followingTools && !!source.delta.caps?.tools;
-          tools = await getTools(toolNames?.filter(permitted), prompt.configuredTools, all);
-          if (all) tools = tools.filter((tool) => permitted(tool.function.name));
-          let context;
-          if (followingTools && !compacted) ({ prompt, context } = await fitContext(prompt, tools, current, prefs, promptSource));
-          const { raw, ...roundContext } = context ?? estimateContext(prompt, tools);
-          roundEstimate = raw;
-          run.context = roundContext;
+          const prepared = await context.prepareRequest({ recovery, retryingOverflow });
+          const { prompt, messages, stats } = prepared;
+          tools = prepared.tools;
+          run.context = stats;
           liveChats.touch(run);
           run.defaultReasoningEffort = prompt.defaultReasoningEffort;
           try {
             await complete(prompt, {
               ...prompt.generation, stream: true, stream_options: request.stream_options,
-              messages: providerMessages(prompt.messages), tools,
+              messages, tools,
             }, signal, run, liveChats);
             break;
           } catch (error) {
             signal.throwIfAborted();
-            if (!compacted && /context.{0,40}(?:length|limit|window)|too many tokens|prompt.{0,30}too long/i.test(error.message)) {
-              compacted = true;
-              passes = [['attachments'], ['tools', TOOL_CAPS.at(-1)], ['answers', ANSWER_CAPS.at(-1)]];
+            if (!retryingOverflow && /context.{0,40}(?:length|limit|window)|too many tokens|prompt.{0,30}too long/i.test(error.message)) {
+              retryingOverflow = true;
               continue;
             }
             if (drops >= 3 || (error.status && ![502, 503, 504].includes(error.status))) throw error;
@@ -394,7 +290,6 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         recordRound(inProgress);
         inProgress = null;
         if (!work.length || run.steered) break;
-        followingTools = true;
         if (rounds >= limit) {
           const decision = run.prefs.continueButton !== false ? await pause(run, { kind: 'round-limit', limit }) : {};
           if (!decision.more) {

@@ -20,7 +20,7 @@
 import { capsOf, chatHistoryOffset, prov, requestPrefs, running, serverManagedRun, serverRoundContext } from './state.js';
 import { CPT, anchoredEstimate, armTokens, estimate, primeTokens, reqCacheOf, reqKey, requestTokens } from './context-tokens.js';
 import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput, dropOldAttachments } from './context-history.js';
-import { budget, compact, compactAllowance, compactionInFlight, hasFoldableActiveRounds } from './context-compact.js';
+import { budget, compact as compactHistory, compactionInFlight, hasFoldableActiveRounds } from './context-compact.js';
 import { estimateSavedPrompt, useStoredPrompt } from './prompt-source.js';
 import { inputTokens } from './generation-stats.mjs';
 
@@ -34,7 +34,7 @@ export {
   CPT, IMAGE_TOKENS, AUDIO_BYTES_PER_TOKEN,
   anchoredEstimate, calibrate, scaleFactor, scaledEstimate, primeImageDims,
 } from './context-tokens.js';
-export { budget, compact, compactAllowance, askOnce, KEEP_ROUNDS, prefetchChat, prefetchTurn } from './context-compact.js';
+export { budget, compactAllowance, askOnce, KEEP_ROUNDS, prefetchChat, prefetchTurn } from './context-compact.js';
 
 const emptyStats = { used: 0, window: 0, limit: 0, pct: 0, stripped: 0, compacted: false, cache: null };
 const statsByChat = new WeakMap();
@@ -77,127 +77,182 @@ function cacheStats(chatId, msgs) {
 }
 export const ctxStats = (c) => c ? statsByChat.get(c) || emptyStats : last;
 export const resetContextStats = (c) => statsByChat.delete(c);
-const autoCompactAt = new WeakMap();
-const preparedPrompts = new WeakMap();
+const contexts = new WeakMap();
 
-/* --------------------------- the entry point ---------------------------
-   Called before every completion (so tool output is accounted for as soon as
-   it lands). Returns the request messages, already stripped/compacted. */
-export async function prepareMessages(c, { p = prov(c), caps = capsOf(p), tools = [], extraMessages = [], previous, signal, rewound = false } = {}) {
-  // a summary triggered from the UI may still be running: its result belongs in
-  // this request, not in the next one (see compact in context-compact.js)
-  const pending = compactionInFlight(c);
-  if (pending) await pending.catch(() => {});
-  armTokens(p); // a message is being sent: this model may be counted (and loaded) from here on
-  const b = budget(p, caps, c);
-  const [draft] = extraMessages;
-  let recovery = draft ? {
-    id: draft.tool_calls[0].id, draft: draft.content,
-    reasoning: draft.reasoning_content ?? draft.reasoning, field: draft.reasoning_content ? 'reasoning_content' : 'reasoning',
-  } : undefined;
-  const prior = preparedPrompts.get(previous);
-  let { base = buildMessages(c, p), passes = [], stripped = 0 } = prior || {};
-  const withReminder = () => useStoredPrompt(base.concat(extraMessages), c, p, { kind: 'chat', passes, recovery });
-  const rebuildPrompt = () => {
-    base = buildMessages(c, p);
-    passes = [];
-    return withReminder();
-  };
-  let msgs = withReminder();
-  const attachments = () => {
-    passes.push(['attachments']);
-    stripped += dropOldAttachments(base);
-  };
-  const cap = (kind, n) => {
-    passes.push([kind, n]);
-    stripped += (kind === 'tools' ? capToolOutput : capAnswers)(base, n);
-  };
-  await primeTokens(msgs, tools, p);
-  // what this request really costs: the provider's own count when it has one
-  // (exact — see requestTokens), the calibrated estimate otherwise
-  let exact = false;
-  let rawEstimate = 0;
-  const measure = async () => {
-    const n = await requestTokens(msgs, tools, p);
-    exact = n != null;
-    const storedEstimate = !exact && chatHistoryOffset(c) ? await estimateSavedPrompt(msgs, tools).catch(() => null) : null;
-    rawEstimate = storedEstimate ?? (chatHistoryOffset(c) && exact ? n : estimate(msgs, tools, p));
-    return n ?? anchoredEstimate(rawEstimate, c.id);
-  };
-  let used = await measure();
-  let compacted = false;
-
-  // Drop the failed draft and its reasoning before changing any earlier messages.
-  if (b.window && used > b.limit && recovery && (recovery.draft || recovery.reasoning)) {
-    recovery = { ...recovery, draft: null, reasoning: undefined };
-    extraMessages = [{ role: 'assistant', content: null, tool_calls: draft.tool_calls }, extraMessages[1]];
-    msgs = withReminder();
-    used = await measure();
+export function contextFor(chat) {
+  let context = contexts.get(chat);
+  if (!context) {
+    context = new ContextManager(chat);
+    contexts.set(chat, context);
   }
-  // A submission reminder can reuse the already prepared prefix while it fits.
-  if (b.window && (!prior || used > b.limit)) {
-    if (prior) {
-      stripped = 0;
-      msgs = rebuildPrompt();
-      used = await measure();
-    }
-    // the untrimmed request — the same number the meter shows. This is what
-    // the compact threshold watches: the stored chat is what keeps growing,
-    // and strip alone is not allowed to absorb the overshoot forever.
-    const raw = used;
-    // strip, cheapest first, until the request fits
-    for (const pass of [attachments, ...TOOL_CAPS.map((n) => () => cap('tools', n)), ...ANSWER_CAPS.map((n) => () => cap('answers', n))]) {
-      if (used <= b.limit) break;
-      pass();
-      used = await measure();
-    }
-    const prefs = requestPrefs(c);
-    const rebuild = async () => {
-      msgs = rebuildPrompt();
-      if (prefs.compactMode == null || prefs.compactMode === 'background' || (await measure()) > b.limit) attachments();
-      for (const n of TOOL_CAPS) { if ((await measure()) <= b.limit) break; cap('tools', n); }
-      for (const n of ANSWER_CAPS) { if ((await measure()) <= b.limit) break; cap('answers', n); }
-      used = await measure();
+  return context;
+}
+
+class ContextManager {
+  #lastCompactAt = 0;
+  #preparedPrompts = new WeakMap();
+
+  constructor(chat) {
+    this.chat = chat;
+  }
+
+  appendMessage(message) {
+    this.chat.messages.push(message);
+  }
+
+  appendAssistantRound(assistant, round) {
+    assistant.rounds.push(round);
+    if (round.calls.length) assistant.toolCalls = [...assistant.toolCalls, ...round.calls];
+  }
+
+  recordToolResult(call, result) {
+    call.result = result.content;
+    call.isError = result.isError;
+    if (result.images?.length) call.images = result.images;
+    if (result.media?.length) call.media = result.media;
+  }
+
+  compact(p, options) {
+    return compactHistory(this.chat, p, options);
+  }
+
+  recoverOverflow({ p, tools, signal }) {
+    return this.compact(p, { force: true, tools, activeTurn: true, signal });
+  }
+
+  async #compactAtThreshold(raw, threshold, prefs, p, opts, rewound) {
+    if (raw < threshold) return false;
+    const now = Date.now();
+    const canFold = prefs.compactMode !== 'strip' && opts.activeTurn && hasFoldableActiveRounds(this.chat);
+    if (!rewound && !canFold && now - this.#lastCompactAt <= 60_000) return false;
+    if (!await this.compact(p, opts)) return false;
+    this.#lastCompactAt = now;
+    return true;
+  }
+
+  // Prepare one request after the latest user message or completed tool batch.
+  async prepareRequest({
+    p = prov(this.chat), caps = capsOf(p), tools = [], extraMessages = [], previous, signal, rewound = false,
+  } = {}) {
+    const c = this.chat;
+    signal?.throwIfAborted();
+    // a summary triggered from the UI may still be running: its result belongs in
+    // this request, not in the next one (see compact in context-compact.js)
+    const pending = compactionInFlight(c);
+    if (pending) await pending.catch(() => {});
+    signal?.throwIfAborted();
+    armTokens(p); // a message is being sent: this model may be counted (and loaded) from here on
+    const b = budget(p, caps, c);
+    const [draft] = extraMessages;
+    let recovery = draft ? {
+      id: draft.tool_calls[0].id, draft: draft.content,
+      reasoning: draft.reasoning_content ?? draft.reasoning, field: draft.reasoning_content ? 'reasoning_content' : 'reasoning',
+    } : undefined;
+    const prior = this.#preparedPrompts.get(previous);
+    let { base = buildMessages(c, p), passes = [], stripped = 0 } = prior || {};
+    const withReminder = () => useStoredPrompt(base.concat(extraMessages), c, p, { kind: 'chat', passes, recovery });
+    const rebuildPrompt = () => {
+      base = buildMessages(c, p);
+      passes = [];
+      return withReminder();
     };
-    if (prefs.autoCompact) {
-      // the raw request crossing the compact threshold → compact right away,
-      // before the request can grow past the window mid-run. Between rounds,
-      // an oversized active tool turn summarizes its older rounds and keeps
-      // its freshest rounds raw; older completed turns use cached notes or
-      // answer-only replay, then old pairs are omitted if needed. Fresh tool
-      // rounds can fill the window again during the cooldown, so allow another
-      // checkpoint when there is new work to summarize.
-      const threshold = Math.floor((b.window * (Number(prefs.compactAt) || 85)) / 100);
-      const at = Math.min(threshold, b.limit);
-      const now = Date.now();
-      const activeTurn = running(c.id);
-      const opts = { tools, activeTurn, signal, threshold: rewound ? at : undefined };
-      const canFold = prefs.compactMode !== 'strip' && activeTurn && hasFoldableActiveRounds(c);
-      if (raw >= at && (rewound || canFold || now - (autoCompactAt.get(c) || 0) > 60_000) && await compact(c, p, opts)) {
-        compacted = true;
-        autoCompactAt.set(c, now);
-        await rebuild();
-      }
-      // still over the hard limit once measured, run one more compaction pass
-      if (used > b.limit && await compact(c, p, { ...opts, force: true })) { compacted = true; await rebuild(); }
-    }
-    // nothing left to compact (or auto-compact off) and still over the limit:
-    // say so instead of sending a request the server is guaranteed to refuse.
-    if (used > b.limit) {
-      const over = used - b.limit;
-      throw new Error(`Context window exceeded: request needs ${used} tokens but only ${b.limit} fit (${over} over). Trim or clear older files and messages, compact manually, or lower the tool/answer caps in Settings.`);
-    }
-  }
+    let msgs = withReminder();
+    const attachments = () => {
+      passes.push(['attachments']);
+      stripped += dropOldAttachments(base);
+    };
+    const cap = (kind, n) => {
+      passes.push([kind, n]);
+      stripped += (kind === 'tools' ? capToolOutput : capAnswers)(base, n);
+    };
+    await primeTokens(msgs, tools, p);
+    // what this request really costs: the provider's own count when it has one
+    // (exact — see requestTokens), the calibrated estimate otherwise
+    let exact = false;
+    let rawEstimate = 0;
+    const measure = async () => {
+      const n = await requestTokens(msgs, tools, p);
+      exact = n != null;
+      const storedEstimate = !exact && chatHistoryOffset(c) ? await estimateSavedPrompt(msgs, tools).catch(() => null) : null;
+      rawEstimate = storedEstimate ?? (chatHistoryOffset(c) && exact ? n : estimate(msgs, tools, p));
+      return n ?? anchoredEstimate(rawEstimate, c.id);
+    };
+    let used = await measure();
+    let compacted = false;
 
-  const assistant = c.messages.at(-1);
-  const liveStart = assistant?.role === 'assistant' ? {
-    id: assistant.id, text: assistant.content?.length || 0,
-    thinking: assistant.thinking?.length || 0, rounds: assistant.rounds?.length || 0,
-  } : null;
-  last = { used, exact, rawEstimate, window: b.window, limit: b.limit, pct: b.window ? Math.min(100, Math.round((used / b.window) * 100)) : 0, stripped, compacted, cache: cacheStats(c.id, msgs), liveStart };
-  statsByChat.set(c, last);
-  preparedPrompts.set(msgs, { base, passes, stripped });
-  return msgs;
+    // Drop the failed draft and its reasoning before changing any earlier messages.
+    if (b.window && used > b.limit && recovery && (recovery.draft || recovery.reasoning)) {
+      recovery = { ...recovery, draft: null, reasoning: undefined };
+      extraMessages = [{ role: 'assistant', content: null, tool_calls: draft.tool_calls }, extraMessages[1]];
+      msgs = withReminder();
+      used = await measure();
+    }
+    // A submission reminder can reuse the already prepared prefix while it fits.
+    if (b.window && (!prior || used > b.limit)) {
+      if (prior) {
+        stripped = 0;
+        msgs = rebuildPrompt();
+        used = await measure();
+      }
+      // the untrimmed request — the same number the meter shows. This is what
+      // the compact threshold watches: the stored chat is what keeps growing,
+      // and strip alone is not allowed to absorb the overshoot forever.
+      const raw = used;
+      // strip, cheapest first, until the request fits
+      for (const pass of [attachments, ...TOOL_CAPS.map((n) => () => cap('tools', n)), ...ANSWER_CAPS.map((n) => () => cap('answers', n))]) {
+        if (used <= b.limit) break;
+        pass();
+        used = await measure();
+      }
+      const prefs = requestPrefs(c);
+      const rebuild = async () => {
+        msgs = rebuildPrompt();
+        if (prefs.compactMode == null || prefs.compactMode === 'background' || (await measure()) > b.limit) attachments();
+        for (const n of TOOL_CAPS) { if ((await measure()) <= b.limit) break; cap('tools', n); }
+        for (const n of ANSWER_CAPS) { if ((await measure()) <= b.limit) break; cap('answers', n); }
+        used = await measure();
+      };
+      if (prefs.autoCompact) {
+        const opts = { tools, activeTurn: running(c.id), signal, threshold: rewound ? b.threshold : undefined };
+        if (await this.#compactAtThreshold(raw, b.threshold, prefs, p, opts, rewound)) {
+          compacted = true;
+          await rebuild();
+        }
+        // still over the hard limit once measured, run one more compaction pass
+        if (used > b.limit && await this.compact(p, { ...opts, force: true })) {
+          compacted = true;
+          await rebuild();
+        }
+      }
+      // nothing left to compact (or auto-compact off) and still over the limit:
+      // say so instead of sending a request the server is guaranteed to refuse.
+      if (used > b.limit) {
+        const over = used - b.limit;
+        throw new Error(`Context window exceeded: request needs ${used} tokens but only ${b.limit} fit (${over} over). Trim or clear older files and messages, compact manually, or lower the tool/answer caps in Settings.`);
+      }
+    }
+
+    signal?.throwIfAborted();
+    const assistant = c.messages.at(-1);
+    const liveStart = assistant?.role === 'assistant' ? {
+      id: assistant.id, text: assistant.content?.length || 0,
+      thinking: assistant.thinking?.length || 0, rounds: assistant.rounds?.length || 0,
+    } : null;
+    last = { used, exact, rawEstimate, window: b.window, limit: b.limit, pct: b.window ? Math.min(100, Math.round((used / b.window) * 100)) : 0, stripped, compacted, cache: cacheStats(c.id, msgs), liveStart };
+    statsByChat.set(c, last);
+    this.#preparedPrompts.set(msgs, { base, passes, stripped });
+    return { messages: msgs, tools };
+  }
+}
+
+// Keep the messages-only interface for callers that already have their tools.
+export async function prepareMessages(c, options) {
+  const { messages } = await contextFor(c).prepareRequest(options);
+  return messages;
+}
+
+export function compact(c, p, options) {
+  return contextFor(c).compact(p, options);
 }
 
 /* A provider refused the request because it was too long: compact hard and let
