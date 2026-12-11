@@ -31,7 +31,7 @@ async function promptTools(names, servers, discovered, configured = [], { omitUn
     if (server.enabled === false || server.transport === 'builtin') continue;
     add((discovered.get(server) || []).map((tool) => schema(server.name, server.id, tool)));
   }
-  add(canvasToolDefs().map((tool) => schema('canvas', 'canvas', tool, true)));
+  add(canvasToolDefs({ serverRender: true }).map((tool) => schema('canvas', 'canvas', tool, true)));
   add(alarmToolDefs().map((tool) => schema('alarm', 'alarm', tool, true)));
   add([submissionTool]);
   if (Array.isArray(configured)) add(configured);

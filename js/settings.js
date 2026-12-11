@@ -56,7 +56,7 @@ $('settingsTabs').onclick = (e) => {
    Save button — the hint in the footer shows when something is uncommitted. */
 const NUM_FIELDS = ['contextWindow', 'compactAt', 'compactKeep', 'compactRounds', 'stripSummaryTokens', 'pasteAsFile', 'mcpTimeout', 'imageMaxEdge', 'videoFps', 'videoAskSeconds',
   'maxTokens', ...SAMPLING_NUMS];
-const CHK_FIELDS = ['autoCompact', 'enterToSend', 'continueButton', 'notifySound', 'parallelTools',
+const CHK_FIELDS = ['autoCompact', 'enterToSend', 'continueButton', 'notifySound', 'parallelTools', 'earlyParallelTools',
   'showStats', 'showTurnStats', 'showThinking', 'expandTools', 'compactSteps', 'userMarkdown', 'thinkingMarkdown',
   'fullCode', 'noAutoScroll', 'alwaysSidebar', 'modelCaps', 'micButton',
   'backend_sampling', 'autoSamplers', 'noReasoning', 'dropReasoning', 'canvasNet', 'sendOriginalVideo'];

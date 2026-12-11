@@ -1,4 +1,5 @@
 const { fail, token } = require('./server-workspace');
+const { createCanvasRenderer } = require('./server-canvas-render');
 const types = ['html', 'svg', 'xml', 'markdown', 'mermaid', 'code', 'plaintext'];
 const typeOf = (type) => types.includes(type) ? type : 'html';
 const size = 512 * 1024;
@@ -23,6 +24,7 @@ function history(rows, pinned) {
 
 function createCanvas(workspace, media) {
   const { store, record, changed, checkHead } = workspace;
+  const renderCanvas = createCanvasRenderer(workspace, media);
   const get = (id) => record('canvas', id);
   const paneRecord = (row) => {
     if (!row.value) return row;
@@ -106,10 +108,11 @@ function createCanvas(workspace, media) {
       const key = body.meta?.assistantId;
       const writes = /^canvas__(?:create|edit|clear|pin_version|restore_version)$/.test(body.name);
       if (writes && key && !get(id).value?.hist.some((row) => row.key === key)) snapshot(id, key, true);
-      return canvasToolsCall(body.name, media.expandArgs(body.args || {}), { sessionId: id, meta: body.meta, ops });
+      return canvasToolsCall(body.name, media.expandArgs(body.args || {}), { sessionId: id, meta: body.meta, ops, serverRender: true });
     });
     toolQueue = result.catch(() => {});
-    return result;
+    const output = await result;
+    return output.render ? renderCanvas(output, id, signal) : output;
   }
 
   async function route(req, id, action, url, read) {

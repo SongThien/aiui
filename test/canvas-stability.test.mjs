@@ -58,6 +58,7 @@ try {
 
   // wide viewport → the canvas pane is open beside the thread
   const page = await (await browser.newContext({ viewport: { width: 1280, height: 800 } })).newPage();
+  await page.addInitScript(() => localStorage.setItem('aiui.hello', '1'));
   await page.goto(BASE + '/', { waitUntil: 'domcontentloaded' });
   await waitUp(`${BASE}/api/mcp`, srv, 'server', () => slog);
 
@@ -99,6 +100,23 @@ try {
   ok('a real document change repaints', afterMarker === base + 1, `${base} → ${afterMarker}`);
   ok('the pane holds a live frame', await page.evaluate(() => document.querySelectorAll('#canvasView iframe').length === 1));
   ok('csp connect-src allows only inlined bytes by default', (await srcdoc()).includes('connect-src data: blob:;'));
+
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.locator('#canvasConsoleCopy').click();
+  await page.getByText('Canvas log copied.', { exact: true }).waitFor();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  ok('Copy log includes the level and message even while the console is collapsed',
+    copied === '[log] run v1' && await page.locator('#canvasConsoleBar').getAttribute('aria-expanded') === 'false');
+
+  await page.getByRole('button', { name: 'Capture canvas' }).click();
+  await page.getByText('Canvas image copied.', { exact: true }).waitFor();
+  const pngHeader = await page.evaluate(async () => {
+    const items = await navigator.clipboard.read();
+    const png = await items.find((item) => item.types.includes('image/png')).getType('image/png');
+    return Array.from(new Uint8Array(await png.slice(0, 8).arrayBuffer()));
+  });
+  ok('Capture copies a PNG without repainting the live frame',
+    Buffer.from(pngHeader).toString('hex') === '89504e470d0a1a0a' && (await paints()) === afterMarker);
 
   // sending a message must not repaint the pane
   await page.fill('#input', 'hi again');
@@ -178,6 +196,33 @@ try {
   ok('repeated canvas edits make one turn', editResult.count === 1 && editResult.turn);
   ok('merged turn retains original document and latest diff', editResult.original && editResult.diff);
   ok('latest canvas edit is saved', editResult.stored === '<b>second edit</b>');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(async () => {
+    const { settings } = await import('/js/state.js');
+    settings.canvasEngine = 'image';
+  });
+  await page.locator('#canvasMode').click(); // show the Image preview from the editor
+  await page.waitForFunction(() => document.querySelector('#canvasView .canvas-raster')?.naturalWidth > 0);
+  await page.getByRole('button', { name: 'Capture canvas' }).click();
+  await page.waitForFunction(() => !document.getElementById('canvasCapture').disabled);
+  const matchesPreview = await page.evaluate(async () => {
+    const displayed = document.querySelector('#canvasView .canvas-raster');
+    const items = await navigator.clipboard.read();
+    const png = await items.find((item) => item.types.includes('image/png')).getType('image/png');
+    const copied = await createImageBitmap(png);
+    if (copied.width !== displayed.naturalWidth || copied.height !== displayed.naturalHeight) return false;
+    const surface = document.createElement('canvas');
+    surface.width = copied.width;
+    surface.height = copied.height;
+    const draw = surface.getContext('2d', { willReadFrequently: true });
+    draw.drawImage(displayed, 0, 0);
+    const expected = draw.getImageData(0, 0, surface.width, surface.height).data;
+    draw.clearRect(0, 0, surface.width, surface.height);
+    draw.drawImage(copied, 0, 0);
+    return draw.getImageData(0, 0, surface.width, surface.height).data.every((value, index) => value === expected[index]);
+  });
+  ok('Capture copies the existing Image preview in the phone layout', matchesPreview);
 } catch (err) {
   ok('probe ran', false, String(err?.message || err));
   try {

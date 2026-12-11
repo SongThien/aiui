@@ -14,6 +14,7 @@ function liveChat(workspace, onChange) {
       started: Date.now(), decoder: new StringDecoder('utf8'), pending: '',
       text: '', think: '', calls: new Map(), version: 0,
     };
+    run.turnStarted = run.started - (assistant.ms || 0);
     if (active.get(chatId)?.managed) return;
     if (active.has(chatId)) forget(active.get(chatId));
     active.set(chatId, run);
@@ -28,7 +29,8 @@ function liveChat(workspace, onChange) {
 
   function reset(run) {
     Object.assign(run, { started: Date.now(), decoder: new StringDecoder('utf8'), pending: '',
-      text: '', think: '', calls: new Map(), liveCalls: null, complete: false, usage: null, context: null, field: undefined });
+      text: '', think: '', calls: new Map(), liveCalls: null, complete: false, usage: null, context: null, field: undefined,
+      roundStarted: null, roundEnded: null });
     touch(run);
   }
 
@@ -68,11 +70,13 @@ function liveChat(workspace, onChange) {
       if (!call || typeof call !== 'object') continue;
       const index = call.index ?? position;
       const previous = run.calls.get(index) || { id: '', name: '', args: '' };
+      if (run.toolQueue?.has(previous)) continue;
       if (call.id) previous.id = call.id;
       previous.name += call.function?.name || '';
       previous.args += call.function?.arguments || '';
       run.calls.set(index, previous);
     }
+    if (calls.length) run.toolQueue?.stream(run.calls);
     if (active.get(run.chatId) === run) onChange();
   }
 
@@ -85,10 +89,15 @@ function liveChat(workspace, onChange) {
   }
 
   function snapshot(run) {
-    const calls = run.liveCalls || [...run.calls.values()].filter(({ name }) => name && name !== 'submit_answer' && name !== 'system_request');
+    const now = Date.now();
+    const calls = run.liveCalls || [...run.calls].sort(([a], [b]) => a - b).map(([, call]) => call)
+      .filter(({ name }) => name && name !== 'submit_answer' && name !== 'system_request');
     return {
       chatId: run.chatId, id: run.id, msgId: run.assistant.id, version: run.version,
       roundCount: run.assistant.rounds?.length || 0, managed: run.managed,
+      elapsedMs: now - run.turnStarted,
+      roundElapsedMs: run.roundStarted == null ? undefined : (run.roundEnded ?? now) - run.roundStarted,
+      roundStreaming: run.roundStarted != null && run.roundEnded == null,
       context: run.context, usage: run.usage, compacting: run.compacting,
       cur: { text: run.submit ? '' : run.text, think: run.think, field: run.field, defaultReasoningEffort: run.defaultReasoningEffort, calls },
     };

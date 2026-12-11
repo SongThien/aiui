@@ -26,7 +26,7 @@ export function keptToolRounds(prefs) {
 }
 
 // Prefer the configured tail. When compaction is required and that tail
-// leaves nothing to fold, keep at most the newest round verbatim.
+// leaves nothing to fold, keep at least the newest tool round available for generation.
 export function planToolCompaction(message, prefs, { completed = false, required = false } = {}) {
   const rounds = message?.rounds || [];
   const mode = compactMode(prefs.compactMode);
@@ -42,7 +42,7 @@ export function planToolCompaction(message, prefs, { completed = false, required
   }
   const keep = keptToolRounds(prefs);
   const upto = required && toolIndexes.length <= keep
-    ? toolIndexes.at(-1) + (toolIndexes.length === 1 ? 1 : 0)
+    ? toolIndexes.at(-1)
     : toolIndexes.at(-keep);
   if (upto == null || upto <= rawFrom) return null;
   return { kind: mode === 'strip' ? 'strip' : 'summary', from: replay?.field === 'earlySummary' ? replay.upto : 0, upto };

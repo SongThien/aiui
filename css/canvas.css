@@ -104,13 +104,15 @@ html.canvas-resizing #canvas iframe { pointer-events: none; }
    itself known), then a scrolling mono list. Hidden entirely while the document
    has printed nothing — quiet documents deserve a quiet pane. */
 .canvas-console { border-top: 1px solid var(--line); background: var(--card); }
+.canvas-console-head { display: flex; align-items: center; }
 .canvas-console-bar {
-  display: flex; align-items: center; gap: 7px; width: 100%;
+  display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0;
   padding: 6px 12px; border: 0; background: none; cursor: pointer;
   font-size: 12px; color: var(--muted-fg);
 }
 .canvas-console-bar:hover { color: var(--fg); background: var(--secondary); }
 .canvas-console-bar i:first-child { font-size: 14px; }
+#canvasConsoleCopy { margin: 0 8px 0 2px; flex-shrink: 0; white-space: nowrap; }
 .canvas-console-n {
   font-family: var(--mono); font-size: 11px;
   padding: 0 6px; border-radius: 999px;

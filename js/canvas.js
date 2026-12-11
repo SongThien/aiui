@@ -40,6 +40,7 @@ const canvas = { chatId: null, content: '', type: 'html', loaded: '', painted: n
 let versionPreview = null;
 let pinnedVersions = [];
 let previewRequest = 0;
+let capturingCanvas = false;
 
 function updateVersionList(doc) {
   pinnedVersions = [...(doc?.vers || [])].sort((a, b) => b.ts - a.ts);
@@ -124,6 +125,7 @@ function paintCanvasConsole() {
   const has = canvasLogs.length > 0;
   box.classList.toggle('hidden', !has);
   box.classList.toggle('open', has && consoleOpen);
+  $('canvasConsoleBar').setAttribute('aria-expanded', String(has && consoleOpen));
   box.classList.toggle('has-error', canvasLogs.some((l) => l.kind === 'error'));
   $('canvasConsoleN').textContent = has
     ? canvasLogTotal > canvasLogs.length ? `${canvasLogs.length}+` : String(canvasLogs.length)
@@ -587,6 +589,35 @@ window.addEventListener('message', async (event) => {
 });
 
 $('canvasConsoleBar').addEventListener('click', () => { consoleOpen = !consoleOpen; paintCanvasConsole(); });
+$('canvasConsoleCopy').addEventListener('click', async () => {
+  if (!canvasLogs.length) return;
+  const lines = canvasLogs.map(({ kind, text }) => `[${kind}] ${text}`);
+  if (canvasLogTotal > canvasLogs.length) lines.unshift(`[${canvasLogTotal - canvasLogs.length} earlier entries omitted]`);
+  const text = lines.join('\n');
+  try {
+    // LAN pages on a phone can be HTTP, where the Clipboard API is unavailable.
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+    else {
+      const field = document.createElement('textarea');
+      field.value = text;
+      field.readOnly = true;
+      field.style.cssText = 'position:fixed;inset:0 auto auto 0;opacity:0;font-size:16px;pointer-events:none';
+      const focused = document.activeElement;
+      (document.fullscreenElement || document.body).appendChild(field);
+      try {
+        field.focus({ preventScroll: true });
+        field.select();
+        if (!document.execCommand('copy')) throw new Error('Copy unavailable');
+      } finally {
+        field.remove();
+        focused?.focus({ preventScroll: true });
+      }
+    }
+    toast('Canvas log copied.');
+  } catch {
+    toast('Could not copy the Canvas log.', 'err');
+  }
+});
 const canvasView = $('canvasView');
 let previewWidth = 0, previewHeight = 0;
 new ResizeObserver(() => {
@@ -844,9 +875,9 @@ function liveFrameForRender(render, sid) {
   return null;
 }
 
-async function captureCanvasRender(render, sid, signal) {
+async function captureCanvasRender(render, sid, signal, { detached = false } = {}) {
   signal?.throwIfAborted();
-  const box = paneBox();
+  const box = detached ? null : paneBox();
   const width = Math.min(CAPTURE_MAX, Math.max(16, Math.round(render.width) || (box ? box[0] : 1024)));
   const height = Math.min(CAPTURE_MAX, Math.max(16, Math.round(render.height) || (box ? box[1] : 768)));
   const type = render.type || 'html';
@@ -864,16 +895,15 @@ async function captureCanvasRender(render, sid, signal) {
   if (Number.isFinite(render.durationMs) && render.durationMs > 0) {
     const durationMs = Math.max(250, Math.min(60000, render.durationMs));
     const fps = Number.isFinite(render.fps) ? Math.max(4, Math.min(20, render.fps)) : 10;
-    return captureCanvasVideo({ ...render, content, type, width, height, captureAfterMs, durationMs, fps }, sid, signal);
+    return captureCanvasVideo({ ...render, content, type, width, height, captureAfterMs, durationMs, fps }, sid, signal, detached);
   }
   const liveRender = { ...render, content, type };
-  const liveFrame = liveFrameForRender(liveRender, sid);
+  const liveFrame = detached ? null : liveFrameForRender(liveRender, sid);
   if (liveFrame) {
     if (captureAfterMs) await waitForCapture(captureAfterMs, signal);
     try {
       if (liveFrame === liveFrameForRender(liveRender, sid)) {
-        const snap = await liveSnapshot(signal, liveFrame, true);
-        const shot = await rasterFromSvg({ svg: foreignSvg(snap.html, width, height), bitmaps: snap.bitmaps, logs: snap.logs, width, height, needsRun: true });
+        const shot = await captureLiveStill(liveFrame, width, height, signal);
         signal?.throwIfAborted();
         return { ...shot, width, height };
       }
@@ -891,13 +921,13 @@ async function captureCanvasRender(render, sid, signal) {
   const afterLoad = render.inject?.scriptTiming === 'after_load';
   const shot = await rasterizeCanvas({ content, doc: page, type, mime, width, height, captureAfterMs, afterLoad, signal });
   signal?.throwIfAborted();
-  if (page && sid === canvasSession() && canvas.open && !versionPreview && !canvas.editing) {
+  if (!detached && page && sid === canvasSession() && canvas.open && !versionPreview && !canvas.editing) {
     const preview = await canvasRenderDocument({ ...render, content, type, mime });
     signal?.throwIfAborted();
     if (sid === canvasSession() && canvas.open && !versionPreview && !canvas.editing) showInjectedRender(preview);
   }
   // Only restart the pane if it is showing this chat and document.
-  if (render.force_restart !== false && !page && sid === canvasSession() && canvasSession() === sid
+  if (!detached && render.force_restart !== false && !page && sid === canvasSession() && canvasSession() === sid
     && !versionPreview && !canvas.editing && type === canvas.type && content === canvas.content) {
     rebuildCanvasView({ keepZoom: true });
   }
@@ -940,9 +970,9 @@ function loadVideoFrame(frame, page, afterLoad, signal) {
   });
 }
 
-async function captureCanvasVideo(render, sid, signal) {
+async function captureCanvasVideo(render, sid, signal, detached) {
   const { width, height, captureAfterMs } = render;
-  const live = liveFrameForRender(render, sid);
+  const live = detached ? null : liveFrameForRender(render, sid);
   const frame = live || document.createElement('iframe');
   try {
     if (!live) {
@@ -958,7 +988,7 @@ async function captureCanvasVideo(render, sid, signal) {
     return await recordCanvasVideo(async (captureSignal) => {
       const snap = await liveSnapshot(captureSignal, frame, true);
       return rasterSurface({ svg: foreignSvg(snap.html, width, height), bitmaps: snap.bitmaps, logs: snap.logs, width, height });
-    }, { ...render, signal });
+    }, { ...render, signal, detached });
   } finally {
     if (!live) frame.remove();
   }
@@ -997,6 +1027,47 @@ function liveSnapshot(signal, frame = $('canvasView').querySelector('.canvas-fra
   });
 }
 
+async function captureLiveStill(frame, width, height, signal) {
+  const snap = await liveSnapshot(signal, frame, true);
+  return rasterFromSvg({ svg: foreignSvg(snap.html, width, height), bitmaps: snap.bitmaps, logs: snap.logs, width, height, needsRun: true });
+}
+
+$('canvasCapture').addEventListener('click', async () => {
+  const preview = canvasView.querySelector('.canvas-frame, .canvas-raster');
+  if (capturingCanvas || canvasView.classList.contains('hidden')) return;
+  if (!preview) {
+    toast('Open a Canvas preview before capturing.', 'warn');
+    return;
+  }
+  const box = preview.matches('iframe') ? paneBox() : null;
+  const imageReady = preview.matches('img') && preview.complete && preview.naturalWidth > 0;
+  if (!box && !imageReady) {
+    toast('Wait for the Canvas preview to load before capturing.', 'warn');
+    return;
+  }
+  const session = canvasSession();
+  const button = $('canvasCapture');
+  capturingCanvas = true;
+  button.disabled = true;
+  try {
+    if (!navigator.clipboard?.write || !window.ClipboardItem) throw new Error('Image clipboard access is unavailable.');
+    // Start the clipboard write during the click, even if rasterization takes longer.
+    const image = (async () => {
+      const png = imageReady ? preview.src : (await captureLiveStill(preview, ...box)).png;
+      if (session !== canvasSession() || !canvas.open || !canvasView.contains(preview) || canvasView.classList.contains('hidden')) {
+        throw new DOMException('The Canvas preview changed during capture.', 'AbortError');
+      }
+      return (await fetch(png)).blob();
+    })();
+    await Promise.all([image, navigator.clipboard.write([new ClipboardItem({ 'image/png': image })])]);
+    toast('Canvas image copied.', 'ok');
+  } catch (error) {
+    if (error.name !== 'AbortError') toast('Canvas capture failed: ' + error.message, 'err');
+  } finally {
+    capturingCanvas = false;
+    button.disabled = canvas.editing && !canvas.previewing;
+  }
+});
 
 /* Throw the pane's frame away and paint the document again: the document's own
    timers, animations and state start over, and the frozen size bookkeeping is
@@ -1108,6 +1179,7 @@ function syncCanvas() {
   $('canvasMode').textContent = canvas.editing ? (canvas.previewing ? 'Edit' : 'Preview') : 'Edit';
   $('canvasVersions').disabled = canvas.editing;
   $('canvasMode').disabled = !!versionPreview;
+  $('canvasCapture').disabled = capturingCanvas || (canvas.editing && !canvas.previewing);
   $('canvasType').disabled = !!versionPreview;
   $('canvasType').classList.toggle('hidden', canvas.editing);
   $('canvasType').value = canvas.type;

@@ -69,8 +69,10 @@ async function storedPrompt(workspace, providers, source, countTarget) {
   const caps = { vision: !!delta.caps?.vision, video: !!delta.caps?.video, think: !!delta.caps?.think, tools: !!delta.caps?.tools };
   let messages;
   let summaryTokens;
+  let historyTrimPasses = 0;
   if (delta.kind === 'chat') {
     messages = core.replayChat(chat, prefs, caps);
+    historyTrimPasses = core.historyTrimPasses(chat);
   } else if (delta.kind === 'title') {
     messages = core.titleMessages(chat, workspacePrefs.titlePrompt);
   } else if (delta.kind === 'stripped-summary') {
@@ -130,10 +132,11 @@ async function storedPrompt(workspace, providers, source, countTarget) {
   const key = provider.apiKey;
   const authorization = key ? (/^bearer /i.test(key) ? key : 'Bearer ' + key) : null;
   messages = applyPasses(core, messages, delta.passes);
+  if (delta.kind === 'chat') historyTrimPasses = Math.max(historyTrimPasses, core.requestedTrimPasses(delta.passes));
   if (delta.kind === 'chat' && delta.recovery != null) messages = messages.concat(await reminder(delta.recovery));
   messages = core.limitProviderImages(messages, core.modelImageLimit(provider));
   const defaultReasoningEffort = reasoning.effort ? undefined : reasoning.defaultEffort || undefined;
-  return { target, messages, generation, authorization, configuredTools, defaultReasoningEffort };
+  return { target, messages, generation, authorization, configuredTools, defaultReasoningEffort, historyTrimPasses };
 }
 
 module.exports = { providerForChat, storedPrompt };

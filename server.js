@@ -144,21 +144,23 @@ async function handleResume(req, res, url) {
     return sendJson(res, 200, { detached: !!live });
   }
   if (req.method === 'POST' && url.pathname.endsWith('/stop')) {
-    const managed = [...liveChats.active.values()].find((item) => item.managed && item.id === id);
-    managed?.controller.abort();
     if (RUN_ID_OK.test(id)) stoppedRuns.set(id, Date.now());
+    const live = [...liveChats.active.values()].find((item) => item.id === id);
+    if (live?.managed) live.controller.abort();
+    else if (live && url.searchParams.get('save') === '1') {
+      // The browser may have dropped the completed stream buffer before
+      // getting disconnected during its tool phase.
+      live.detached = true;
+      live.disconnected = true;
+      live.complete = false;
+      live.ended = Date.now();
+      await liveChats.save(live);
+    } else if (live) liveChats.forget(live);
     if (run) {
-      if (run.live && url.searchParams.get('save') === '1') {
-        run.live.detached = true;
-        run.live.disconnected = true;
-        run.live.complete = false;
-        run.live.ended = Date.now();
-        await liveChats.save(run.live);
-      } else if (run.live) liveChats.forget(run.live);
       run.up?.destroy();
       runs.delete(id);
     }
-    return sendJson(res, 200, { stopped: !!run || !!managed });
+    return sendJson(res, 200, { stopped: !!run || !!live });
   }
   if (req.method === 'DELETE') {
     if (run) {

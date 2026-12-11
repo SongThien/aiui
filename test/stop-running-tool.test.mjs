@@ -39,12 +39,13 @@ try {
   await page.waitForFunction(() => document.querySelector('#modelLabel').textContent === 'Mock');
   await page.locator('#input').fill('Render a canvas');
   await page.locator('#btnSend').click();
-  await page.locator('iframe[sandbox="allow-scripts"]').waitFor();
+  const renderTool = page.locator('.run.live .tool-item').filter({ hasText: 'canvas__render' });
+  await renderTool.waitFor({ state: 'attached' });
+  assert.equal(await page.locator('iframe[sandbox="allow-scripts"]').count(), 0, 'server rendering does not open a capture frame in the chat page');
   const start = Date.now();
   await page.locator('#btnStop').click();
   await page.waitForFunction(() => !document.querySelector('#btnSend').classList.contains('hidden'), null, { timeout: 5000 });
   assert.ok(Date.now() - start < 5000, 'Stop does not wait for the 20-second capture');
-  assert.equal(await page.locator('iframe[sandbox="allow-scripts"]').count(), 0, 'temporary capture frame removed');
   const message = await page.evaluate(async () => (await import('/js/state.js')).chat().messages.at(-1));
   assert.equal(message.aborted, true);
   assert.equal(message.toolCalls.find(call => call.name === 'canvas__render')?.result, 'Stopped.');
@@ -54,7 +55,7 @@ try {
   await page.locator('#newChat').click();
   await page.locator('#input').fill('Render in a second chat');
   await page.locator('#btnSend').click();
-  await page.locator('iframe[sandbox="allow-scripts"]').waitFor();
+  await renderTool.waitFor({ state: 'attached' });
   const url = page.url();
   const otherContext = await browser.newContext();
   await otherContext.addInitScript(() => localStorage.setItem('aiui.hello', '1'));

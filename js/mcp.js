@@ -148,7 +148,7 @@ async function callTool(tc, signal, session = null, meta = {}) {
     if (serverMode()) {
       try {
         r = await api('canvas/' + encodeURIComponent(sid) + '/tool', 'POST', { name: tc.name, args, meta }, { signal });
-        if (sid === chat()?.id && !r.render) await loadCanvas({ silent: true });
+        if (sid === chat()?.id && !r.render && tc.name !== 'canvas__render') await loadCanvas({ silent: true });
       } catch (error) {
         if (error.name === 'AbortError') throw error;
         return { content: error.message, isError: true };

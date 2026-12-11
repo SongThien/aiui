@@ -72,17 +72,17 @@ const provider = createServer(async (req, res) => {
       } }] }
       : { content: 'Hosted compaction complete.' };
     if (compactGenerations === 2) {
-      assert(request.messages.some(({ content }) => typeof content === 'string' && content.includes('Saved hosted handoff.')));
-      assert(!request.messages.some(({ tool_call_id }) => tool_call_id === 'call_compact_1'));
+      assert(request.messages.some(({ tool_call_id }) => tool_call_id === 'call_compact_1'), 'keep the sole newest tool result even at the threshold');
     }
     if (compactGenerations === 3) {
       const results = request.messages.filter(({ role }) => role === 'tool').map(({ tool_call_id }) => tool_call_id);
       replayedCompactSummary = request.messages.some(({ content }) => typeof content === 'string' && content.includes('Saved hosted handoff.'))
         && results.includes('call_compact_2') && !results.includes('call_compact_1');
+      await delay(2200);
     }
     const events = [
       { choices: [{ delta }] },
-      { choices: [], usage: { prompt_tokens: compactGenerations === 1 ? 29000 : 4000, completion_tokens: 10 } },
+      { choices: [], usage: { prompt_tokens: compactGenerations <= 2 ? 29000 : 4000, completion_tokens: 10 } },
     ];
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n');
@@ -92,11 +92,22 @@ const provider = createServer(async (req, res) => {
   if (lastUser?.content === 'Record the canvas clip.') {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const result = request.messages.find((message) => message.tool_call_id === 'call_canvas_video');
-    const delta = result
-      ? { content: 'The canvas clip is ready.' }
-      : { tool_calls: [{ index: 0, id: 'call_canvas_video', function: {
+    if (!result) {
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: 'Preparing renders.' } }] }) + '\n\n');
+      await renderReady;
+    }
+    const delta = result ? { content: 'The canvas clip is ready.' } : { tool_calls: [
+      { index: 0, id: 'call_canvas_video', function: {
         name: 'canvas__render', arguments: '{"durationMs":500,"settleMs":0,"width":160,"height":120}',
-      } }] };
+      } },
+      { index: 1, id: 'call_canvas_png', function: {
+        name: 'canvas__render', arguments: JSON.stringify({
+          width: 160, height: 120, captureAfterMs: 250, force_restart: false,
+          vars: { marker: 'server screenshot' },
+          script: 'console.log(canvasVars.marker);', scriptTiming: 'after_load',
+        }),
+      } },
+    ] };
     res.end('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\ndata: [DONE]\n\n');
     return;
   }
@@ -136,6 +147,7 @@ const { promise: secondPhrase, resolve: releaseSecond } = Promise.withResolvers(
 const { promise: secondWritten, resolve: markSecondWritten } = Promise.withResolvers();
 const { promise: finalPhrase, resolve: releaseFinal } = Promise.withResolvers();
 const { promise: canvasToolReady, resolve: releaseCanvasTool } = Promise.withResolvers();
+const { promise: renderReady, resolve: releaseRender } = Promise.withResolvers();
 const { promise: compactSummaryReady, resolve: releaseCompactSummary } = Promise.withResolvers();
 const { promise: continuedRoundReady, resolve: releaseContinuedRound } = Promise.withResolvers();
 let generations = 0;
@@ -153,22 +165,25 @@ try {
     models: [{ id: 'mock', meta: { context_length: 32768 } }],
     baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1',
   }] }));
-  app = spawn(process.execPath, ['server.js'], {
-    cwd: join(import.meta.dirname, '..'),
-    env: { ...process.env, AIUI_LEGACY_LOCAL: '0', HOST: '127.0.0.1', PORT: '0',
-      AIUI_USERNAME: 'admin', AIUI_PASSWORD: 'live-chat-test-password', AIUI_DATA: dir,
-      AIUI_MCP: join(dir, 'mcp.json'), AIUI_PROVIDERS: providerPath },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  const origin = await new Promise((resolve, reject) => {
-    let output = '';
-    app.stdout.on('data', (chunk) => {
-      output += chunk;
-      const match = /http:\/\/127\.0\.0\.1:\d+/.exec(output);
-      if (match) resolve(match[0]);
+  function startApp(port) {
+    app = spawn(process.execPath, ['server.js'], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, AIUI_LEGACY_LOCAL: '0', HOST: '127.0.0.1', PORT: String(port),
+        AIUI_USERNAME: 'admin', AIUI_PASSWORD: 'live-chat-test-password', AIUI_DATA: dir,
+        AIUI_MCP: join(dir, 'mcp.json'), AIUI_PROVIDERS: providerPath },
+      stdio: ['ignore', 'pipe', 'inherit'],
     });
-    app.once('exit', (code) => reject(new Error('AIUI exited with code ' + code)));
-  });
+    return new Promise((resolve, reject) => {
+      let output = '';
+      app.stdout.on('data', (chunk) => {
+        output += chunk;
+        const match = /http:\/\/127\.0\.0\.1:\d+/.exec(output);
+        if (match) resolve(match[0]);
+      });
+      app.once('exit', (code) => reject(new Error('AIUI exited with code ' + code)));
+    });
+  }
+  const origin = await startApp(0);
   function rejectUpgrade(headers, expectedStatus) {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(origin.replace(/^http/, 'ws') + '/api/live-chats', { headers, handshakeTimeout: 5000 });
@@ -203,6 +218,8 @@ try {
   await owner.locator('#input').fill('Keep this running.');
   await owner.locator('#btnSend').click();
   await owner.getByText('First phrase.').waitFor();
+  const working = owner.locator('.run.live > summary .tlabel');
+  const firstWorkingLabel = await working.textContent();
   const ownerContext = await owner.locator('#tokenHint').getAttribute('title');
   assert.match(ownerContext, /^\d+ tokens estimated for the current prompt,/);
   await waiting.bringToFront();
@@ -215,11 +232,13 @@ try {
   // Let normal workspace polling run before closing the tab. It must leave
   // the server's checkpoint intact while the reply is still in flight.
   await delay(4500);
+  assert.notEqual(await working.textContent(), firstWorkingLabel, 'the timer advances without any new provider chunks');
 
   const duplicate = await session.newPage();
   await duplicate.goto(owner.url());
   await duplicate.getByText('First phrase.').waitFor();
   assert.equal(await duplicate.locator('#btnSend').isDisabled(), true);
+  assert.match(await duplicate.locator('.run.live > summary .tlabel').textContent(), /Working… (?:[4-9]|\d{2,})s/, 'a later viewer inherits the elapsed server time');
   assert.equal(await duplicate.locator('#tokenHint').getAttribute('title'), ownerContext);
   const chatUrl = owner.url();
   await owner.close();
@@ -248,6 +267,24 @@ try {
   await reopened.addStyleTag({ content: '.run-inner { min-height: 120vh; }' });
   await summary.click();
   assert.equal(await isOpen(), true, 'clicking opens the live run fold');
+  const repaint = () => reopened.evaluate(async () => {
+    const state = await import('/js/state.js');
+    const { renderThread } = await import('/js/render.js');
+    const chat = state.chat();
+    const saved = chat.messages.at(-1);
+    const before = document.querySelector('#thread details.run.live');
+    if (saved.remoteLive || !state.serverLiveMessage(chat.id, saved).remoteLive || !before) {
+      throw new Error('Expected a hosted reply that is live only in the rendered view');
+    }
+    renderThread();
+    const after = document.querySelector('#thread details.run.live');
+    if (!after || after === before) throw new Error('Expected a rebuilt live fold');
+    return after.open;
+  });
+  assert.equal(await repaint(), true, 'full repaint preserves the open hosted tool log');
+  await summary.click();
+  assert.equal(await repaint(), false, 'full repaint respects a manually closed hosted tool log');
+  await summary.click();
   const atBottom = () => reopened.waitForFunction(() => {
     const thread = document.getElementById('thread');
     return thread.scrollHeight - thread.scrollTop - thread.clientHeight <= 4;
@@ -300,13 +337,41 @@ try {
   releaseCompactSummary();
   await compactPage.getByText('Hosted compaction complete.').waitFor();
   assert.equal(replayedCompactSummary, true, 'the next provider request replaces the old tool result with the handoff and retains the newest result');
-  await compactPage.getByRole('button', { name: 'Continue', exact: true }).click();
+  const appExited = once(app, 'exit');
+  app.kill();
+  await appExited;
+  assert.equal(await startApp(new URL(origin).port), origin);
+  await compactPage.reload();
+  await compactPage.evaluate(async () => {
+    const { settings } = await import('/js/state.js');
+    settings.showStats = settings.showTurnStats = true;
+    (await import('/js/render.js')).renderThread();
+  });
+  const total = compactPage.locator('.msg.assistant .msg-stats').last();
+  const elapsed = (label) => Number(label.match(/([\d.]+)s elapsed/)?.[1]);
+  const priorElapsed = elapsed(await total.textContent());
+  assert(priorElapsed >= 2, 'the saved turn has elapsed time to carry forward');
+  await compactPage.locator('button.cont').click();
   await compactPage.getByText('Continued compacted work.').waitFor();
+  const continuedWorking = compactPage.locator('.run.live > summary .tlabel');
+  const continuedLabel = await continuedWorking.textContent();
+  assert(Number(continuedLabel.match(/Working… (\d+)s/)?.[1]) >= Math.round(priorElapsed), 'Continue starts the working clock from the saved time');
+  const liveTotal = await total.textContent();
+  assert(elapsed(liveTotal) >= priorElapsed && liveTotal.includes('≈'), 'live totals include the saved time and new output');
+  await compactPage.waitForFunction(({ previous, totalBefore }) => {
+    const body = document.querySelector('.msg.assistant:has(.run.live) .msg-body');
+    const total = body?.querySelector('.msg-stats')?.textContent;
+    const round = body?.querySelector(':scope > .turn-stats')?.textContent;
+    return total && total !== totalBefore && Number(round?.match(/([\d.]+)s elapsed/)?.[1]) > 0 &&
+      Number(total.match(/([\d.]+)s elapsed/)?.[1]) > previous;
+  }, { previous: priorElapsed, totalBefore: liveTotal });
   assert.match(await compactPage.locator('#tokenHint').getAttribute('title'), /^\d+ tokens estimated for the current prompt,/);
   releaseContinuedRound();
   await compactPage.waitForFunction(() => document.querySelector('#tokenHint').title.includes('Last prompt sent: 4,300 tokens'));
+  assert.match(await total.textContent(), /out 40\b/, 'the finished total includes usage from the continued round');
+  console.log('PASS  Continue carries forward the working clock and updates live totals between provider chunks');
   await compactPage.close();
-  console.log('PASS  Hosted auto-compact follows measured usage without a provider tokenizer and shows progress');
+  console.log('PASS  Hosted auto-compact follows measured usage without a provider tokenizer and Continue after app restart shows the fitted prompt');
   // Close every viewer before the model emits the canvas call. The server
   // must write the canvas, run the next model round, and save the answer.
   await reopened.close();
@@ -378,21 +443,45 @@ try {
   await otherDevice.locator('#btnSend').waitFor();
   await otherDevice.locator('#input').fill('Record the canvas clip.');
   await otherDevice.locator('#btnSend').click();
-  await caughtUp.getByText('The canvas clip is ready.').waitFor();
+  await otherDevice.locator('.run.live summary .tval').getByText('Preparing renders.', { exact: true }).waitFor({ state: 'attached' });
+  await caughtUp.close();
+  await otherDevice.close();
+  await waiting.close();
+  releaseRender();
+  await expectSavedRender();
+  async function expectSavedRender() {
+    for (let i = 0; i < 120; i++) {
+      const { value } = await (await session.request.get(chatsApi)).json();
+      if (value.messages.at(-1).content === 'The canvas clip is ready.') return;
+      await delay(250);
+    }
+    assert.fail('The turn did not finish with every browser tab closed');
+  }
   const recordedChat = (await (await session.request.get(chatsApi)).json()).value;
-  const recorded = recordedChat.messages.at(-1).toolCalls[0];
-  assert.equal(recorded.isError, false);
+  const [recorded, screenshot] = recordedChat.messages.at(-1).toolCalls;
+  assert.equal(recorded.isError, false, recorded.result);
   assert.equal(recorded.media[0].kind, 'video');
   const clip = await session.request.get(origin + '/api/media/' + recorded.media[0].id + '/original');
   assert.equal(clip.ok(), true);
   assert.match(clip.headers()['content-type'], /^video\/(?:webm|mp4)$/);
   assert.ok((await clip.body()).length > 100);
-  console.log('PASS  A canvas clip recorded on one device is stored and available to the other device');
+  assert.equal(screenshot.isError, false, screenshot.result);
+  assert.match(screenshot.result, /Console output[\s\S]*server screenshot/);
+  assert.deepEqual(screenshot.images, ['aiui-media://' + screenshot.media[0].id]);
+  const png = await deviceTwo.request.get(origin + '/api/media/' + screenshot.media[0].id + '/original');
+  assert.equal(png.headers()['content-type'], 'image/png');
+  const bytes = await png.body();
+  assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [160, 120]);
+  const reopenedAfterRender = await deviceTwo.newPage();
+  await reopenedAfterRender.goto(canvasChatUrl);
+  await reopenedAfterRender.getByText('The canvas clip is ready.').waitFor();
+  console.log('PASS  Server captured a PNG and video with every browser tab closed');
   console.log('PASS  WebSocket authentication, offline reconnection, duplicate tab, and detached HTTP stream recovery');
 } finally {
   releaseSecond();
   releaseFinal();
   releaseCanvasTool();
+  releaseRender();
   releaseCompactSummary();
   releaseContinuedRound();
   await browser?.close();

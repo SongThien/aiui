@@ -1,9 +1,10 @@
-export async function recordCanvasVideo(capture, { durationMs, fps, width, height, signal }) {
+export async function recordCanvasVideo(capture, { durationMs, fps, width, height, signal, detached = false }) {
   const output = document.createElement('canvas');
   if (!output.captureStream || typeof MediaRecorder === 'undefined') {
     throw new Error('This browser cannot record canvas video.');
   }
-  const mime = ['video/mp4', 'video/webm;codecs=vp8', 'video/webm'].find((type) => MediaRecorder.isTypeSupported(type));
+  const formats = detached ? ['video/webm;codecs=vp8', 'video/webm'] : ['video/mp4', 'video/webm;codecs=vp8', 'video/webm'];
+  const mime = formats.find((type) => MediaRecorder.isTypeSupported(type));
   if (!mime) throw new Error('This browser has no supported video encoder.');
 
   const scale = Math.min(1, 1280 / Math.max(width, height));
@@ -13,10 +14,14 @@ export async function recordCanvasVideo(capture, { durationMs, fps, width, heigh
   const ctx = output.getContext('2d', { alpha: false });
   const first = await capture(signal);
   signal?.throwIfAborted();
-  const stream = output.captureStream(fps);
+  const stream = output.captureStream(detached ? 0 : fps);
+  const [track] = stream.getVideoTracks();
   const sampleController = new AbortController();
   const interval = 1000 / fps;
-  const paint = (frame) => ctx.drawImage(frame.surface, 0, 0, output.width, output.height);
+  const paint = (frame) => {
+    if (detached) track.requestFrame();
+    ctx.drawImage(frame.surface, 0, 0, output.width, output.height);
+  };
 
   return new Promise((resolve, reject) => {
     let recorder, sampleTimer, endTimer, ending = false;

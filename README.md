@@ -34,6 +34,13 @@ When hosting with HTTPS, forward the original `Host` and set `AIUI_SECURE_COOKIE
 Forward WebSocket upgrades for `/api/live-chats` through the same proxy.
 `HOST` and `PORT` control the listen address and port.
 
+In server mode, `canvas__render` uses a fresh headless Chromium session for
+PNG and video captures. Install it with `npx playwright install chromium` or
+set `AIUI_CHROMIUM_PATH` to an existing Chrome or Chromium executable. The
+default viewport is 1024×768. A capture can run with no chat tab open and
+does not reset the user's interactive preview. The renderer can load public
+assets from supported CDNs, including jsDelivr and unpkg.
+
 Chat saves send changed messages with a revision head. For model requests, the
 browser sends the saved chat revision, the context operations and selected tool
 names. The server builds prompts from saved chats and settings, resolves tool
@@ -334,11 +341,10 @@ its props, args or setup data — and as a bare global per key, so one HTML temp
 can be rendered with different data; `script` runs at global scope *before* the
 document's own scripts, to set up, seed a game, or drive an animation to the state
 worth looking at, and can call `canvasDefine(name, value)` to publish a global.
-Neither is ever written to the document: the stored text keeps none of it, and the
-pane **previews the page that ran** (leaving preview — Edit, Apply, a rebuild —
-shows the stored document again). A script that throws is reported in the render's
-console text like any other error in the document, and the canvas's own CSP is
-untouched. Caps: 16 KB of `vars`, 64 KB of `script`.
+The injected values and script apply to the capture only in server mode. In
+browser-only mode, the pane also previews the injected page until its next
+rebuild. Script errors appear in the capture's console output.
+Caps: 16 KB of `vars`, 64 KB of `script`.
 
 **Pinned versions are the canvas's commits.** `canvas__pin_version` copies the live
 document aside under its own id, labeled and filed with the model turn that
@@ -382,12 +388,9 @@ raster `canvas__render` produces; a reference whose record has been pruned says
 so instead of showing a broken image.
 The pane repaints only when something that affects the picture actually
 changes — the document, its type, the preview engine or that network setting:
-sending a message, Regenerating back to an unchanged canvas, or a
-`canvas__render` of the very document on screen all leave the running frame
-(a game mid-play included) exactly as it is. `canvas__render` runs the same
-document in its own
-throwaway frame, so the *model* sees the same post-JS result you see (see the
-`render` notes above). The pane header has a **type dropdown** (html/svg/xml/
+Sending a message or regenerating back to an unchanged canvas keeps the
+running frame. In server mode, `canvas__render` captures its own copy of the
+saved document. The pane header has a **type dropdown** (html/svg/xml/
 markdown/mermaid/code/plaintext) that sets how the document is interpreted —
 stored with the chat, shared with `canvas__render`, and hidden while you edit.
 The **preview engine** lives in Settings → *Generation*: **Live** (the default,

@@ -19,6 +19,7 @@ import { allowSubmission, internalCall, internalPrefix, readSubmission, submissi
 import { askOnce, calibrate, contextFor, ctxStats, isOverflow, prefetchChat, resetContextStats } from './context.js';
 import { readGenerationUsage, sumGenerationUsage } from './generation-stats.mjs';
 import { onSync, post, syncSupported } from './sync.js';
+import { createToolQueue } from './tool-queue.mjs';
 
 const runs = new Map();
 const followUps = new WeakMap();
@@ -109,6 +110,7 @@ const slimCall = (tc) => ({
   id: tc.id, name: tc.name, args: tc.args,
   result: typeof tc.result === 'string' ? tc.result.slice(0, 4000) : tc.result,
   isError: tc.isError,
+  phase: tc.phase,
 });
 
 
@@ -449,6 +451,72 @@ async function watchHostedTurn(c, id, signal) {
   }
 }
 
+function browserToolQueue(c, assistant, live, view, rounds, prefs, tools, early, report) {
+  const { signal } = live.controller;
+  const defined = new Set(tools?.map((tool) => tool.function.name));
+  const canUse = (name) => activeTools(c, agentPrefs(settings, c)).some((tool) => tool.function.name === name);
+  let stopPolling = false;
+  let stopPollTimer;
+  const pollRemoteStop = async () => {
+    if (!stopPolling || signal.aborted) return;
+    try {
+      const response = await fetch(`/api/resume/${encodeURIComponent(live.runId)}?from=0`, { signal, cache: 'no-store' });
+      if (response.ok && (await response.json()).stopped) { live.controller.abort(); return; }
+    } catch { /* try again when the connection returns */ }
+    if (stopPolling && !signal.aborted) stopPollTimer = setTimeout(pollRemoteStop, 600);
+  };
+  const queue = createToolQueue({
+    parallel: prefs.parallelTools !== false, early, signal,
+    include: (call) => !internalCall(call.name),
+    canStart: (call) => defined.has(call.name),
+    async approve(call, gate) {
+      const unavailable = { content: `Tool ${call.name} is unavailable to this agent.`, isError: true };
+      const denied = { content: `Approval was not granted for ${call.name}.`, isError: true };
+      await refreshAgentSettings();
+      if (!canUse(call.name)) return unavailable;
+      const profile = agentPrefs(settings, c);
+      if (!profile.approvalTools.includes(call.name) || hasToolApproval(c.id, profile.agentId, call.name)) return;
+      const pause = new AbortController();
+      live.pause = pause;
+      if (steeringReady(c)) pause.abort();
+      const approvalSignal = AbortSignal.any([gate, pause.signal]);
+      try {
+        if (approvalSignal.aborted) return denied;
+        const { approved, conversation } = await toolApprovalPrompt(view, call, approvalSignal);
+        if (!approved || approvalSignal.aborted) return denied;
+        await refreshAgentSettings();
+        if (approvalSignal.aborted) return denied;
+        if (agentPrefs(settings, c).agentId !== profile.agentId || !canUse(call.name)) return unavailable;
+        if (conversation && chats.includes(c) && !saveToolApproval(c.id, profile.agentId, call.name)) {
+          toast('Could not save approval for this conversation.', 'warn');
+        }
+      } finally {
+        pause.abort();
+        live.pause = null;
+      }
+    },
+    execute(call, begin) {
+      begin();
+      return waitForTool(callTool(call, signal, c.id, { assistantId: assistant.id, callId: call.id, turn: rounds }), signal);
+    },
+    update(call) {
+      const card = view.addToolCard(call);
+      if (call.result != null) card.set({ content: call.result, isError: call.isError, images: call.images, media: call.media });
+      if (serverMode() && live.runId && !stopPolling) {
+        stopPolling = true;
+        stopPollTimer = setTimeout(pollRemoteStop, 600);
+      }
+      report();
+    },
+  });
+  return Object.assign(queue, {
+    close() {
+      stopPolling = false;
+      clearTimeout(stopPollTimer);
+    },
+  });
+}
+
 async function run(c, user = null, continuedAssistant = null, { rewound = false } = {}) {
   // A mirrored run already owns the assistant message for this chat.
   if (running(c.id) || !chats.includes(c)) return;
@@ -631,6 +699,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       if (chat() === c) renderHints();
 
       let toolCalls = [];
+      let queue;
       try {
         let drops = 0;
         let compacted = false;
@@ -652,10 +721,15 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
             view.startRoundStats(t0);
             try {
               requested = true;
-              toolCalls = await streamCompletion(body, a, view, signal, p, c.id, report, prefs.noReasoning, submission);
+              queue = browserToolQueue(c, a, live, view, rounds, prefs, tools, !recovery && prefs.earlyParallelTools !== false, report);
+              toolCalls = await streamCompletion(body, a, view, signal, p, c.id, report, prefs.noReasoning, submission, queue);
               rMs = Date.now() - t0;
               rUsage = a._usage || null;
             } finally {
+              if (signal.aborted && (queue?.calls.length || a.content.length > start || a.thinking.length > thinkStart)) {
+                rMs = Date.now() - t0;
+                rUsage = a._usage || null;
+              }
               delete a._usage;
               view.endRoundStats(rUsage, rMs);
             }
@@ -673,6 +747,10 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
             }
             break;
           } catch (err) {
+            queue?.cancelPending();
+            await queue?.settle();
+            queue?.close();
+            if (queue?.calls.length) throw err; // an early call may already have committed a side effect
             if (err.name === 'AbortError') throw err;
             // The provider refused the prompt as too long: compact hard and retry once.
             if (requested && !compacted && isOverflow(err) && await context.recoverOverflow({ p, tools, signal })) {
@@ -698,21 +776,19 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
           }
         }
       } catch (err) {
+        const calls = queue?.calls || [];
+        if (calls.length || a.content.slice(start).trim() || a.thinking.slice(thinkStart).trim()) {
+          context.appendAssistantRound(a, { text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls, usage: rUsage, ms: rMs });
+        }
+        a._liveCalls = [];
         if (err.name === 'AbortError') {
-          // keep whatever the interrupted round had streamed, in order
-          if (a.content.slice(start).trim() || a.thinking.slice(thinkStart).trim()) {
-            context.appendAssistantRound(a, { text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs });
-          }
           if (chat()?.id === c.id) loadCanvas({ silent: true }).catch(() => {});
           dismiss(turnNotice);
           throw err;
         }
         showToolError(view, err);
         notify(String(err?.message || err), 'err', { id: turnNotice, title: `Turn failed in ${c.title}` });
-        // keep whatever the failed round had streamed, in order
-        if (a.content.slice(start).trim() || a.thinking.slice(thinkStart).trim()) {
-          context.appendAssistantRound(a, { text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs });
-        }
+        if (calls.length) a.aborted = true;
         break;
       }
 
@@ -765,91 +841,13 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         a._liveCalls = [];
         report(true);
         view.endSeg(); // text streamed so far becomes its own segment, before the tool cards
-        // the model emitted these calls together, so they are independent: run them
-        // in parallel. Cards are created up-front in the model's order and each one
-        // fills in whenever its own call returns, however they interleave.
-        const cards = toolCalls.map((tc) => view.addToolCard(tc));
-        const canUse = (name) => currentTools().some((tool) => tool.function.name === name);
-        const approvalPause = new AbortController();
-        live.pause = approvalPause;
-        if (steeringReady(c)) approvalPause.abort();
-        const approvalSignal = AbortSignal.any([signal, approvalPause.signal]);
-        // The active provider stream has already ended while tools are running.
-        // A different browser can still request Stop using that stream's run id;
-        // poll its stop marker so the owning tab aborts the tool phase too.
-        let stopPollTimer = 0, stopPolling = true;
-        const pollRemoteStop = async () => {
-          if (!stopPolling || signal.aborted) return;
-          try {
-            const response = await fetch(`/api/resume/${encodeURIComponent(live.runId)}?from=0`, { signal, cache: 'no-store' });
-            if (response.ok && (await response.json()).stopped) { live.controller.abort(); return; }
-          } catch { /* a transient poll failure does not stop the turn */ }
-          if (stopPolling && !signal.aborted) stopPollTimer = setTimeout(pollRemoteStop, 600);
-        };
-        if (serverMode() && live.runId) stopPollTimer = setTimeout(pollRemoteStop, 600);
-        const approvalQueue = new Map();
-        const approveTool = async (tc) => {
-          const profile = agentPrefs(settings, c);
-          if (!canUse(tc.name) || !profile.approvalTools.includes(tc.name)) return true;
-          if (approvalSignal.aborted) return false;
-          if (hasToolApproval(c.id, profile.agentId, tc.name)) return true;
-
-          const { approved, conversation } = await toolApprovalPrompt(view, tc, approvalSignal);
-          signal.throwIfAborted();
-          await refreshAgentSettings();
-          signal.throwIfAborted();
-          if (approvalSignal.aborted) return false;
-          if (conversation && chats.includes(c) && agentPrefs(settings, c).agentId === profile.agentId && canUse(tc.name)) {
-            if (!saveToolApproval(c.id, profile.agentId, tc.name)) toast('Could not save approval for this conversation. Approved once.', 'warn');
-          }
-          return approved;
-        };
-        const exec = async (tc, i) => {
-          // A tool call belongs to the chat the turn started in. Passing the
-          // run's id keeps canvas writes off another chat if this chat is
-          // deleted or switched away mid-run (chat()?.id would move).
-          // the run meta lets a canvas tool file the copies it pins under this turn
-          // A conversation grant can also cover calls to the same tool in this batch.
-          const previous = approvalQueue.get(tc.name);
-          const decision = previous ? previous.then(() => approveTool(tc)) : approveTool(tc);
-          approvalQueue.set(tc.name, decision);
-          const approved = await decision;
-          let res;
-          if (!approved) res = { content: `Approval was not granted for ${tc.name}.`, isError: true };
-          if (!canUse(tc.name)) res = { content: `Tool ${tc.name} is unavailable to this agent.`, isError: true };
-          if (!res) {
-            signal.throwIfAborted();
-            res = await waitForTool(callTool(tc, signal, c.id, { assistantId: a.id, callId: tc.id, turn: rounds }), signal);
-            signal.throwIfAborted();
-          }
-          // metadata only — the bytes live in the media store, so the chat record
-          // and every copy of it (cross-tab report, context, export) stay small
-          context.recordToolResult(tc, res);
-          cards[i].set(res);
-          report();
-        };
+        for (const call of toolCalls) view.addToolCard(call);
         try {
-          if (prefs.parallelTools === false) {
-            for (let i = 0; i < toolCalls.length; i++) await exec(toolCalls[i], i);
-          } else {
-            await Promise.all(toolCalls.map(exec));
-          }
-        } catch (err) {
-          if (err.name !== 'AbortError') throw err;
-          // whatever never came back is marked stopped, not left "running" forever
-          toolCalls.forEach((tc, i) => {
-            if (tc.result == null) {
-              const result = { content: 'Stopped.', isError: true };
-              context.recordToolResult(tc, result);
-              cards[i].set(result);
-            }
-          });
-          throw err;
+          queue.finish(toolCalls);
+          await queue.settle();
+          signal.throwIfAborted();
         } finally {
-          stopPolling = false;
-          clearTimeout(stopPollTimer);
-          approvalPause.abort();
-          live.pause = null;
+          queue.close();
         }
         view.newSeg(); // any following answer text continues after the tool cards
         saveChats();
@@ -889,11 +887,6 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       if (settings.notifySound) chime(); // the answer is ready — say so out loud
       break;
     }
-    // message-level totals for the stats line: sum of what each round reported
-    const usage = a.rounds.map((r) => r.usage).reduce(sumGenerationUsage, null);
-    if (usage) a.usage = usage;
-    else delete a.usage;
-    a.ms = a.rounds.reduce((s, r) => s + (r.ms || 0), 0);
     if (capped) {
       // the user declined to continue past the round limit: say why it ended
       a.capped = maxRounds;
@@ -909,7 +902,13 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     else notify(String(err?.message || err), 'err', { id: turnNotice, title: `Turn failed in ${c.title}` });
   } finally {
     clearTimeout(progress.timer);
-    view?.finish();
+    if (view) {
+      const usage = a.rounds.reduce((total, round) => sumGenerationUsage(total, round.usage), null);
+      if (usage) a.usage = usage;
+      else delete a.usage;
+      a.ms = a.rounds.reduce((total, round) => total + (round.ms || 0), 0);
+      view.finish();
+    }
     if (serverMode() && !live.hosted) {
       if (await flushServerChats(false, c.id) && live.runId) {
         await api('live-chats/' + encodeURIComponent(c.id) + '/finish', 'POST', { runId: live.runId }).catch(() => {});
@@ -933,7 +932,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
   }
 }
 
-async function streamCompletion(body, msg, view, signal, p = prov(), session = null, onProgress = null, noReasoning = settings.noReasoning, submission = null) {
+async function streamCompletion(body, msg, view, signal, p, session, onProgress, noReasoning, submission, queue) {
   // An id the proxy keys a replay buffer to: when the page's socket dies
   // (phone locked, app switched) the provider request keeps running into it,
   // and the break is caught up over /api/resume below instead of dropping the
@@ -947,7 +946,7 @@ async function streamCompletion(body, msg, view, signal, p = prov(), session = n
   const live = new Map(); // stream index → { card, at }: a card that streams its input in
   // One parser for both the live socket and the replayed buffer, so a resumed
   // stream lands in msg exactly as the live one would have.
-  const onChunk = makeChunkParser(msg, view, acc, live, bumpLive, session, noReasoning, submission);
+  const onChunk = makeChunkParser(msg, view, acc, live, bumpLive, session, noReasoning, submission, queue);
   const at = { n: 0, done: false, saw: false }; // bytes folded in; [DONE] seen; any data seen
   let broke = false; // the socket to the proxy died before the stream did
   let res = null;
@@ -1018,15 +1017,18 @@ async function streamCompletion(body, msg, view, signal, p = prov(), session = n
     if (at.done) dropRun(runId); // the round finished; the buffer is dead weight now
   }
 
-  return [...acc.values()].filter((tc) => tc.name).map((tc) => ({
-    id: tc.id || 'call_' + uid(), name: tc.name, args: tc.args || '{}',
-  }));
+  const calls = [...acc].sort(([a], [b]) => a - b).map(([, call]) => call).filter((call) => call.name);
+  for (const call of calls) {
+    call.id ||= 'call_' + uid();
+    call.args ||= '{}';
+  }
+  return calls;
 }
 
 /* The per-chunk stream parser, split out of the read loop: the same function
    folds in live bytes and replayed bytes, so resuming a stream that broke when
    the phone locked appends to the answer exactly where the socket left off. */
-function makeChunkParser(msg, view, acc, live, bumpLive, session, noReasoning, submission) {
+function makeChunkParser(msg, view, acc, live, bumpLive, session, noReasoning, submission, queue) {
   return (chunk) => {
     if (chunk.usage || chunk.timings) msg._usage = readGenerationUsage(msg._usage, chunk);
     const choice = chunk.choices?.[0];
@@ -1048,9 +1050,10 @@ function makeChunkParser(msg, view, acc, live, bumpLive, session, noReasoning, s
       else { msg.content += d.content; view.stream(); }
       bumpLive();
     }
-    for (const tc of d.tool_calls || []) {
-      const i = tc.index ?? 0;
+    for (const [position, tc] of (d.tool_calls || []).entries()) {
+      const i = tc.index ?? position;
       const cur = acc.get(i) || { id: '', name: '', args: '' };
+      if (queue.has(cur)) continue;
       if (tc.id) cur.id = tc.id;
       if (tc.function?.name) cur.name += tc.function.name;
       if (tc.function?.arguments) cur.args += tc.function.arguments;
@@ -1060,12 +1063,13 @@ function makeChunkParser(msg, view, acc, live, bumpLive, session, noReasoning, s
       view.toolHint(cur.name);
       // mount the card the moment the tool is named, then keep its input
       // block in sync with the arguments as they arrive
-      if (!live.has(i) && cur.id) live.set(i, { card: view.addToolCard({ id: cur.id, name: cur.name, args: '' }), at: 0 });
+      if (!live.has(i) && cur.id) live.set(i, { card: view.addToolCard(cur), at: 0 });
       const l = live.get(i);
       if (l && Date.now() - l.at > 150) { l.at = Date.now(); l.card.args(cur.args); }
       canvasLive(cur.name, cur.args, session); // a canvas document is previewed as it is written
       bumpLive();
     }
+    if (d.tool_calls?.length) queue.stream(acc);
   };
 }
 

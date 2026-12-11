@@ -1,23 +1,23 @@
 import { internalCall } from './submission.mjs';
 import { inputTokens, sumGenerationUsage } from './generation-stats.mjs';
-import { ANSWER_CAPS, TOOL_CAPS, capAnswers, capToolOutput, roundsTranscript } from './prompt-data.mjs';
+import { ANSWER_CAPS, TOOL_CAPS, applyHistoryTrim, historyTrimPasses, roundsTranscript } from './prompt-data.mjs';
 import { CPT, estimatePrompt, estimateFromCalibration, promptCalibration } from './prompt-estimate.mjs';
 import { applyToolCompaction, contextBudget, planToolCompaction } from './compaction-policy.mjs';
 
-const shrink = [
-  ...TOOL_CAPS.map((cap) => (messages) => capToolOutput(messages, cap)),
-  ...ANSWER_CAPS.map((cap) => (messages) => capAnswers(messages, cap)),
-];
+const trimSteps = TOOL_CAPS.length + ANSWER_CAPS.length;
 
 export class HostedContextManager {
   #followingTools = false;
   #supportsCount = true;
   #baseline;
   #roundEstimate;
+  #historyTrimPasses = 0;
 
-  constructor({ run, source, toolNames, record, checkpoint, prefsFor, getPrompt, getTools, providerMessages, readPromptJson, publish }) {
+  constructor({ run, source, continued = false, toolNames, record, checkpoint, prefsFor, getPrompt, getTools, providerMessages, readPromptJson, publish }) {
     Object.assign(this, { run, source, toolNames, record, checkpoint, prefsFor, getPrompt, getTools, providerMessages, readPromptJson, publish });
     this.signal = run.controller.signal;
+    this.resuming = continued;
+
   }
 
   #estimate(prompt, tools) {
@@ -38,11 +38,17 @@ export class HostedContextManager {
     return this.#estimate(prompt, tools);
   }
 
-  async #fitPrompt(prompt, tools, head, limit, context) {
+  #applyHistoryTrim(prompt) {
+    applyHistoryTrim(prompt.messages, this.#historyTrimPasses, prompt.historyTrimPasses || 0);
+  }
+
+  async #fitPrompt(prompt, tools, head, limit, context, remember = false) {
     context ??= await this.#measure(prompt, tools, head);
-    for (const pass of shrink) {
+    for (let i = remember ? this.#historyTrimPasses : 0; i < trimSteps; i++) {
       if (context.used <= limit) break;
-      pass(prompt.messages);
+      const changed = applyHistoryTrim(prompt.messages, i + 1, i);
+      if (!changed) continue;
+      if (remember) this.#historyTrimPasses = i + 1;
       context = await this.#measure(prompt, tools, head);
     }
     return context;
@@ -79,11 +85,21 @@ export class HostedContextManager {
 
   async #fitContext(prompt, tools, prefs, promptSource, retryingOverflow) {
     const { window, limit, threshold, target } = contextBudget(prefs, this.source.delta.caps?.ctx);
-    if (!window) return { prompt };
     let { head } = promptSource;
+    // A new replay starts with full history. Keep the same caps for this turn
+    // before measuring, so calibration never compares a trimmed round with a
+    // suddenly untrimmed prefix. The saved conversation remains untouched.
+    this.#applyHistoryTrim(prompt);
+    if (!window) return { prompt };
     let context = await this.#measure(prompt, tools, head);
     let compacted = false;
     const { assistant } = this.run;
+    // Legacy saves only have actual usage, not the caps that produced it. If
+    // the estimator is cold, treat an oversized or previously folded turn as
+    // a signal to fit the replay, not as a count of this particular payload.
+    const legacyResume = this.resuming && !context.exact && !this.#historyTrimPasses
+      && prefs.autoCompact !== false && (assistant.earlySummary || assistant.contextFold
+        || assistant.rounds.some(({ usage }) => inputTokens(usage) >= threshold));
     const plan = prefs.autoCompact !== false && (retryingOverflow || context.used >= threshold)
       ? planToolCompaction(assistant, prefs, { required: true }) : null;
     if (plan) {
@@ -96,16 +112,24 @@ export class HostedContextManager {
         if (this.#baseline) this.#baseline = { scale: this.#baseline.scale };
         head = this.record().head;
         prompt = await this.getPrompt({ ...promptSource, head });
+        this.#applyHistoryTrim(prompt);
         context = undefined;
         compacted = true;
       }
     }
     if (retryingOverflow && !compacted) {
-      capToolOutput(prompt.messages, TOOL_CAPS.at(-1));
-      capAnswers(prompt.messages, ANSWER_CAPS.at(-1));
+      // Overflow retries take the strongest caps and keep them for subsequent rounds.
+      applyHistoryTrim(prompt.messages, trimSteps, this.#historyTrimPasses);
+      this.#historyTrimPasses = trimSteps;
       context = undefined;
     }
-    return { prompt, context: await this.#fitPrompt(prompt, tools, head, compacted ? target : limit, context) };
+    const softLimit = compacted || legacyResume ? target
+      : prefs.autoCompact !== false && context?.used >= threshold ? threshold : limit;
+    context = await this.#fitPrompt(prompt, tools, head, softLimit, context, true);
+    if (context.used > limit) {
+      throw new Error(`Context window exceeded: prompt needs ${context.used} tokens but only ${limit} fit. Compact older turns or remove large attachments before continuing.`);
+    }
+    return { prompt, context };
   }
 
   async prepareRequest({ recovery, retryingOverflow }) {
@@ -115,21 +139,30 @@ export class HostedContextManager {
     const { head, value } = this.record();
     const promptSource = { ...source, head, delta: { ...source.delta, recovery } };
     let prompt = await this.getPrompt(promptSource);
+    const savedTrim = historyTrimPasses(value);
+    this.#historyTrimPasses = Math.max(this.#historyTrimPasses, savedTrim, prompt.historyTrimPasses || 0);
     const prefs = await this.prefsFor(value);
     const permitted = (name) => internalCall(name) ? run.submit
       : (prefs.agentTools ? prefs.agentTools.includes(name) : !prefs.disabledTools.includes(name));
     const all = this.#followingTools && !!source.delta.caps?.tools;
     let tools = await this.getTools(this.toolNames?.filter(permitted), prompt.configuredTools, all);
     if (all) tools = tools.filter((tool) => permitted(tool.function.name));
-    let context;
-    // The browser has already fitted the initial request. After a tool batch,
-    // this manager sees the saved results and the tool definitions for the next round.
-    if (this.#followingTools || retryingOverflow) {
-      ({ prompt, context } = await this.#fitContext(prompt, tools, prefs, promptSource, retryingOverflow));
-    }
+    // Check the actual server-built payload before every completion, including
+    // the first call of a Continue after the server and browser have restarted.
+    const fitted = await this.#fitContext(prompt, tools, prefs, promptSource, retryingOverflow);
+    prompt = fitted.prompt;
+    const { context } = fitted;
+    this.resuming = false;
     const { raw, ...stats } = context ?? this.#estimate(prompt, tools);
     this.#roundEstimate = raw;
     this.signal.throwIfAborted();
+    // Save newly applied caps before sending, even if this round is stopped
+    // during prefill and never produces a response checkpoint.
+    if (this.#historyTrimPasses > savedTrim) {
+      const next = { ...run.assistant, hostedContextTrim: this.#historyTrimPasses };
+      this.checkpoint(next);
+      run.assistant.hostedContextTrim = next.hostedContextTrim;
+    }
     return { prompt, messages: this.providerMessages(prompt.messages), tools, stats };
   }
 
@@ -148,6 +181,7 @@ export class HostedContextManager {
       toolCalls: [...assistant.toolCalls, ...round.calls],
       usage: sumGenerationUsage(assistant.usage, round.usage),
       ms: (assistant.ms || 0) + round.ms,
+      hostedContextTrim: this.#historyTrimPasses,
     };
     this.checkpoint(next);
     Object.assign(assistant, next);

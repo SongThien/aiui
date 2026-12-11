@@ -73,6 +73,7 @@ let settings = {
   // agentic
   mcpTimeout: 300,    // seconds an MCP tool call may take (a server can override it)
   parallelTools: true,// one round's tool calls run at the same time; off = one at a time
+  earlyParallelTools: true,
   pinnedModels: {},   // provider id → model ids shown first in the model picker
   // display
   showStats: false,       // tokens + time under each reply
@@ -795,7 +796,13 @@ export function startServerChatSync() {
         const { watch, runs } = pendingSnapshot;
         pendingSnapshot = undefined;
         if (watch === (watching || '')) {
-          const next = new Map(runs.filter((run) => run.managed || !running(run.chatId)).map((run) => [run.chatId, run]));
+          const next = new Map(runs.filter((run) => run.managed || !running(run.chatId)).map((run) => {
+            const previous = serverRuns.get(run.chatId);
+            const observedAt = previous?.id === run.id ? previous.observedAt : now;
+            const startedAt = Number.isFinite(run.elapsedMs) ? now - run.elapsedMs : undefined;
+            const roundStartedAt = run.roundStreaming ? now - run.roundElapsedMs : undefined;
+            return [run.chatId, { ...run, observedAt, startedAt, roundStartedAt }];
+          }));
           const before = serverRuns.get(watching);
           const after = next.get(watching);
           indexChanged ||= next.size !== serverRuns.size || [...next].some(([id, run]) => serverRuns.get(id)?.id !== run.id);
@@ -1151,7 +1158,15 @@ export function serverLiveMessage(chatId, message) {
   const rounds = message.rounds || [];
   if (run?.msgId === message.id && run.cur) {
     live.serverLive = true;
-    applyRemoteProgress(live, { rounds, cur: (run.managed ? rounds.length === run.roundCount : rounds.length <= run.roundCount) ? run.cur : null });
+    live.liveStartedAt = run.startedAt ?? ((message.serverRunIds?.length ?? 0) <= 1 && Number.isFinite(message.ts) ? message.ts : run.observedAt);
+    const cur = (run.managed ? rounds.length === run.roundCount : rounds.length <= run.roundCount) ? run.cur : null;
+    if (cur && Number.isFinite(run.roundElapsedMs)) {
+      live.liveRound = {
+        index: rounds.length, usage: run.usage, ms: run.roundElapsedMs, startedAt: run.roundStartedAt,
+        chars: (cur.text?.length || 0) + (cur.think?.length || 0),
+      };
+    }
+    applyRemoteProgress(live, { rounds, cur });
   } else {
     applyRemoteProgress(live, { rounds: tabRun?.rounds || rounds, cur: tabRun?.cur });
   }

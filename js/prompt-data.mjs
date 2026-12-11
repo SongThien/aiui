@@ -155,6 +155,7 @@ export function replayChat(c, prefs, caps) {
   if (vision && (c.summary || c.strippedSummary || c.messages.some((m) => m.contextStripped || assistantContext(m, prefs.compactMode)))) {
     restoreReferencedImages(out, c);
   }
+  applyHistoryTrim(out, historyTrimPasses(c));
   return out;
 }
 
@@ -380,6 +381,28 @@ export function capAnswers(msgs, n) {
       if (typeof m[k] === 'string' && m[k].length > n) { m[k] = cut(m[k], n); changed++; }
     }
   }
+  return changed;
+}
+
+// Persist the strongest trim on assistant checkpoints. Replaying the same
+// saved history (browser, hosted server, or after restart) never silently
+// expands it. A separate chat or a rewind that drops a checkpoint is independent.
+const historyCaps = [...TOOL_CAPS.map(n => ['tools', n]), ...ANSWER_CAPS.map(n => ['answers', n])];
+
+export const historyTrimPasses = (chat) => (chat.messages || []).reduce((max, { role, hostedContextTrim: n }) =>
+  role === 'assistant' && Number.isInteger(n) && n > max && n <= historyCaps.length ? n : max, 0);
+
+export const requestedTrimPasses = (passes) => {
+  let n = 0;
+  for (const [kind, limit] of passes || []) {
+    if (historyCaps[n]?.[0] === kind && historyCaps[n][1] === limit) n++;
+  }
+  return n;
+};
+
+export function applyHistoryTrim(messages, to, from = 0) {
+  let changed = 0;
+  for (const [kind, n] of historyCaps.slice(from, to)) changed += (kind === 'tools' ? capToolOutput : capAnswers)(messages, n);
   return changed;
 }
 

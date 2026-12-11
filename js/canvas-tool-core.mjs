@@ -5,7 +5,7 @@ export const CANVAS_DOC_MAX = 512 * 1024;
    for every server's tools. Only the wording that named the server's copy changed:
    the document is one thing now, and the tools and the pane share it. */
 
-export function canvasToolDefs() {
+export function canvasToolDefs({ serverRender = false } = {}) {
   return [
     {
       name: 'read',
@@ -34,18 +34,20 @@ export function canvasToolDefs() {
     },
     {
       name: 'render',
-      description: 'Capture the canvas document as a PNG, or pass durationMs to record a playable silent video clip. HTML, SVG, markdown, mermaid, code, XML and plain text are supported. Console output comes back as text. Default: run the document fresh at the canvas-pane size; force_restart:false captures the running pane when available. vars and script apply only to the capture.',
+      description: 'Capture the canvas document as a PNG, or pass durationMs to record a playable silent video clip. HTML, SVG, markdown, mermaid, code, XML and plain text are supported. Console output comes back as text. ' + (serverRender
+        ? 'Runs a fresh copy of the saved canvas on the server, independent of the user’s live preview. Default viewport: 1024×768.'
+        : 'Defaults to a fresh run at the canvas-pane size. force_restart:false can capture the running pane.') + ' vars and script apply only to the capture.',
       inputSchema: {
         type: 'object',
         properties: {
-          width: { type: 'number', description: 'Viewport width in px. Default: the width of the user\'s canvas pane (1024 if that pane is closed)' },
-          height: { type: 'number', description: 'Viewport height in px. Default: the height of the user\'s canvas pane (768 if that pane is closed)' },
-          force_restart: { type: 'boolean', description: 'true (default): run the document from the start. A PNG also rebuilds the pane. false: capture the running pane when it is showing this canvas, or fall back to a fresh run.' },
+          width: { type: 'number', description: serverRender ? 'Viewport width in px, default 1024.' : 'Viewport width in px, defaults to the canvas pane width or 1024.' },
+          height: { type: 'number', description: serverRender ? 'Viewport height in px, default 768.' : 'Viewport height in px, defaults to the canvas pane height or 768.' },
+          ...(!serverRender && { force_restart: { type: 'boolean', description: 'false: use the running pane when available. Default: run the document from the start.' } }),
           captureAfterMs: { type: 'number', description: 'Fixed delay in milliseconds before taking a PNG or starting a video (default 1200, range 0–60000). Counts from page load or from the request when capturing the live pane. A fresh page that is still loading after 3 seconds starts the timer then. Animations and games can keep running throughout the delay. Static PNGs may be captured immediately.' },
           durationMs: { type: 'number', description: 'Record a silent video for this many milliseconds after captureAfterMs. Accepts positive durations, clamped to 250–60000. Omit to take a PNG.' },
           fps: { type: 'number', description: 'Target frames per second when recording a video. Defaults to 10, clamped to 4–20.' },
           type: { type: 'string', description: 'Override how the document is interpreted (default: its stored canvas type). "auto" treats an <svg> root as SVG, anything else as HTML; explicit "svg"/"html" fix wrong auto-detection. Rarely needed — the render repairs and retries malformed SVG itself.' },
-          vars: { type: 'object', description: 'Values for this render only: the document reads them as `window.canvasVars` (also `canvasArgs`, and each key as a bare global), JSON keys to any value. The stored document is never touched — render the same HTML template with different data, the way a React/Vue/Svelte example is driven. The pane previews the page that ran; nothing is written.' },
+          vars: { type: 'object', description: 'Values for this render only. The document reads them as window.canvasVars, canvasArgs, or each key as a bare global.' },
           script: { type: 'string', description: 'JavaScript for this render only. Runs before the document scripts by default. Set scriptTiming to after_load to interact with the page, e.g. document.getElementById("btop").click(). Max 64 KB.' },
           scriptTiming: { type: 'string', enum: ['before_load', 'after_load'], description: 'Defaults to before_load (global scope). after_load runs after window load and waits for top-level await in the injected script before starting captureAfterMs. For asynchronously initialized controls, await readiness before clicking. The capture allows up to 10 extra seconds for the script. vars are always available before load.' },
         },
@@ -254,8 +256,9 @@ export async function canvasToolsCall(name, args, ctx = {}) {
         force_restart: args.force_restart !== false && !inject,
         inject,
       };
-      const size = render.width ? `at ${render.width}×${render.height}px` : 'at the size of the user’s canvas pane';
-      const how = inject
+      const size = ctx.serverRender ? `at ${render.width ?? 1024}×${render.height ?? 768}px`
+        : render.width ? `at ${render.width}×${render.height}px` : 'at the size of the user’s canvas pane';
+      const how = ctx.serverRender ? 'in a fresh server render' : inject
         ? `fresh run with an injection; the user’s canvas pane previews the injected page`
         : render.force_restart
           ? `fresh run`

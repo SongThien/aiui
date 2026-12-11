@@ -185,6 +185,7 @@
       <button id="canvasFull" class="icon-btn" title="View the canvas in full screen"><i class="ri-fullscreen-line"></i></button>
       <button id="canvasReset" class="icon-btn" title="Rebuild the canvas view, discard unsaved edits, and reset zoom to 100%"><i class="ri-refresh-line"></i></button>
       <div class="canvas-actions">
+        <button id="canvasCapture" type="button" class="icon-btn" aria-label="Capture canvas" title="Copy a PNG of the current Canvas preview"><i class="ri-camera-line" aria-hidden="true"></i></button>
         <button id="canvasMode" class="ghost sm" title="Edit this document by hand">Edit</button>
         <button id="canvasClose" class="icon-btn" title="Hide the canvas"><i class="ri-close-line"></i></button>
       </div>
@@ -197,12 +198,15 @@
          output rides along with canvas__render, so the model can debug its own
          canvas code. -->
     <div id="canvasConsole" class="canvas-console hidden">
-      <button id="canvasConsoleBar" class="canvas-console-bar" title="Show / hide the document's console output">
-        <i class="ri-terminal-box-line"></i>
-        <span>Console</span>
-        <span id="canvasConsoleN" class="canvas-console-n"></span>
-        <i class="cc-caret ri-arrow-right-s-line"></i>
-      </button>
+      <div class="canvas-console-head">
+        <button id="canvasConsoleBar" type="button" class="canvas-console-bar" aria-controls="canvasConsoleOut" aria-expanded="false" title="Show / hide the document's console output">
+          <i class="ri-terminal-box-line" aria-hidden="true"></i>
+          <span>Console</span>
+          <span id="canvasConsoleN" class="canvas-console-n"></span>
+          <i class="cc-caret ri-arrow-right-s-line" aria-hidden="true"></i>
+        </button>
+        <button id="canvasConsoleCopy" type="button" class="ghost sm" title="Copy the current Canvas console log"><i class="ri-file-copy-line" aria-hidden="true"></i> Copy log</button>
+      </div>
       <div id="canvasConsoleOut" class="canvas-console-out hidden"></div>
     </div>
     <div id="canvasFoot" class="canvas-foot hidden">
@@ -400,6 +404,7 @@
               <label class="field"><span>MCP request timeout <em>(seconds)</em></span><input id="mcpTimeout" type="number" min="1" max="3600" step="10"></label>
             </div>
             <label class="check"><input type="checkbox" id="parallelTools"> Run the tool calls of one round in parallel <em>(off: call them one at a time, in the model's order)</em></label>
+            <label class="check"><input type="checkbox" id="earlyParallelTools"> Start parallel tools as soon as their input is ready <em>(still waits for earlier approvals)</em></label>
           </section>
 
           <section class="tab-panel hidden" data-panel="io">

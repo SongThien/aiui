@@ -62,14 +62,16 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     });
   }
 
-  function pause(run, data) {
+  function pause(run, data, gate) {
     const signal = run.controller.signal;
     signal.throwIfAborted();
-    if (run.steered) return Promise.resolve({});
+    if (run.steered || gate?.aborted) return Promise.resolve({});
     return new Promise((resolve, reject) => {
       const abort = () => finish(null, signal.reason);
+      const cancelPending = () => { if (!run.waiting?.claim) finish({}); };
       const finish = (value, error) => {
         signal.removeEventListener('abort', abort);
+        gate?.removeEventListener('abort', cancelPending);
         clearTimeout(run.claimTimer);
         run.claimTimer = null;
         run.waiting = null;
@@ -78,6 +80,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
       };
       run.waiting = { ...data, key: token(), finish };
       signal.addEventListener('abort', abort, { once: true });
+      gate?.addEventListener('abort', cancelPending, { once: true });
     });
   }
 
@@ -111,6 +114,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     }
     if (!waiting.claim && body.claim === true) {
       waiting.claim = token();
+      waiting.begin?.();
       // A closed tab may have started a side effect. Never execute the same
       // call again automatically when its outcome is unknown.
       run.claimTimer = setTimeout(() => waiting.finish({}), 180000);
@@ -124,71 +128,50 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     return { ok: true };
   }
 
-  async function execute(run, calls, tools) {
+  function toolQueue(run, tools, createToolQueue, internalCall, early) {
     const signal = run.controller.signal;
     const definitions = new Map(tools.map((tool) => [tool.function.name, tool]));
     let interactionQueue = Promise.resolve();
-    const interact = (data) => {
-      const outcome = interactionQueue.then(() => pause(run, data));
+    const interact = (data, gate) => {
+      const outcome = interactionQueue.then(() => pause(run, data, gate));
       interactionQueue = outcome;
       return outcome;
     };
-    const exec = async (call) => {
+    const approve = async (call, gate) => {
       const spec = definitions.get(call.name);
       const current = workspace.record('chats', run.chatId).value;
       const prefs = await prefsFor(current);
-      const allowed = spec && (prefs.agentTools ? prefs.agentTools.includes(call.name) : !prefs.disabledTools.includes(call.name));
+      const allowed = (profile) => spec && (profile.agentTools ? profile.agentTools.includes(call.name) : !profile.disabledTools.includes(call.name));
       const unavailable = { content: 'Tool ' + call.name + ' is unavailable to this agent.', isError: true };
-      const denied = { content: 'Approval was not granted for ' + call.name + '.', isError: true };
-      let result = unavailable;
-      if (allowed) {
-        const grant = JSON.stringify([prefs.agentId, call.name]);
-        if (prefs.approvalTools.includes(call.name) && !run.grants.has(grant)) {
-          // Each call still needs its own decision. Serialize prompts even
-          // when the provider asked for parallel execution.
-          if (!(await interact({ kind: 'approval', call, agentId: prefs.agentId })).approved) {
-            Object.assign(call, { result: denied.content, isError: true });
-            liveChats.touch(run);
-            return;
-          }
-        }
-        signal.throwIfAborted();
-        const latest = await prefsFor(workspace.record('chats', run.chatId).value);
-        const stillAllowed = latest.agentId === prefs.agentId
-          && (latest.agentTools ? latest.agentTools.includes(call.name) : !latest.disabledTools.includes(call.name));
-        if (!stillAllowed) {
-          Object.assign(call, { result: unavailable.content, isError: true });
-          liveChats.touch(run);
-          return;
-        }
-        try {
-          if (spec.serverId === 'alarm' || spec.function.name === 'canvas__render') {
-            // Browser rendering and the alarm UI share this run's interaction slot.
-            result = (await interact({ kind: 'browser-tool', call })).result
-              || { content: 'The browser tool did not return a result.', isError: true };
-          } else {
-            result = await invoke(spec, call, run, signal);
-            if (result.render) {
-              const { render, ...output } = result;
-              result = (await interact({ kind: 'browser-tool', call, render, result: output })).result
-                || { ...output, isError: true };
-            }
-          }
-        } catch (error) {
-          signal.throwIfAborted();
-          result = { content: 'Tool call failed: ' + error.message, isError: true };
-        }
+      if (!allowed(prefs)) return unavailable;
+      const grant = JSON.stringify([prefs.agentId, call.name]);
+      if (prefs.approvalTools.includes(call.name) && !run.grants.has(grant)
+        && !(await interact({ kind: 'approval', call, agentId: prefs.agentId }, gate)).approved) {
+        return { content: 'Approval was not granted for ' + call.name + '.', isError: true };
       }
       signal.throwIfAborted();
-      call.result = result.content;
-      call.isError = !!result.isError;
-      if (result.images?.length) call.images = result.images;
-      if (result.media?.length) call.media = result.media;
-      liveChats.touch(run);
+      const latest = await prefsFor(workspace.record('chats', run.chatId).value);
+      if (latest.agentId !== prefs.agentId || !allowed(latest)) return unavailable;
     };
-    if (run.prefs.parallelTools === false) {
-      for (const call of calls) await exec(call);
-    } else await Promise.all(calls.map(exec));
+    const execute = async (call, begin, gate) => {
+      const spec = definitions.get(call.name);
+      if (spec.serverId === 'alarm') {
+        return (await interact({ kind: 'browser-tool', call, begin }, gate)).result
+          || { content: 'The browser tool did not return a result.', isError: true };
+      }
+      begin();
+      const result = await invoke(spec, call, run, signal);
+      if (!result.render) return result;
+      const { render, ...output } = result;
+      return (await interact({ kind: 'browser-tool', call, render, result: output })).result
+        || { ...output, isError: true };
+    };
+    return createToolQueue({
+      parallel: run.prefs.parallelTools !== false, early, signal, approve, execute,
+      include: (call) => !run.submit || !internalCall(call.name),
+      canStart: (call) => definitions.has(call.name),
+      update: () => liveChats.touch(run),
+    });
   }
 
   async function generate(run, input) {
@@ -196,12 +179,13 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     const { internalCall, readSubmission } = await import('./js/submission.mjs');
     const { readGenerationUsage } = await import('./js/generation-stats.mjs');
     const { HostedContextManager } = await import('./js/server-context.mjs');
+    const { createToolQueue } = await import('./js/tool-queue.mjs');
     run.readUsage = readGenerationUsage;
     const { source, request, toolNames } = input;
     const signal = run.controller.signal;
     const assistant = run.assistant;
     const context = new HostedContextManager({
-      run, source, toolNames, prefsFor, getPrompt, getTools, providerMessages, readPromptJson,
+      run, source, continued: input.continued === true, toolNames, prefsFor, getPrompt, getTools, providerMessages, readPromptJson,
       record: () => workspace.record('chats', run.chatId),
       checkpoint: (message) => checkpoint(run, message),
       publish: () => liveChats.touch(run),
@@ -216,6 +200,11 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     let recovery = source.delta.recovery;
     let recoveryThinking = '';
     let inProgress;
+    const currentRound = (calls) => ({
+      text: run.submit ? '' : run.text, think: run.think, field: run.field,
+      defaultReasoningEffort: run.defaultReasoningEffort, calls,
+      usage: run.usage, ms: (run.roundEnded ?? Date.now()) - run.started,
+    });
     try {
       while (!run.steered || !run.round) {
         signal.throwIfAborted();
@@ -223,6 +212,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         let drops = 0;
         let retryingOverflow = false;
         let tools;
+        let queue;
         for (;;) {
           liveChats.reset(run);
           const prepared = await context.prepareRequest({ recovery, retryingOverflow });
@@ -231,13 +221,26 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
           run.context = stats;
           liveChats.touch(run);
           run.defaultReasoningEffort = prompt.defaultReasoningEffort;
+          queue = toolQueue(run, tools || [], createToolQueue, internalCall, !recovery && run.prefs.earlyParallelTools !== false);
+          run.toolQueue = queue;
+          run.roundStarted = run.started;
+          liveChats.touch(run);
           try {
             await complete(prompt, {
               ...prompt.generation, stream: true, stream_options: request.stream_options,
               messages, tools,
-            }, signal, run, liveChats);
+            }, signal, run, liveChats).finally(() => {
+              run.roundEnded = Date.now();
+              liveChats.touch(run);
+            });
             break;
           } catch (error) {
+            if (queue.calls.length) {
+              queue.cancelPending();
+              inProgress = currentRound(queue.calls);
+              await queue.settle();
+              throw error;
+            }
             signal.throwIfAborted();
             if (!retryingOverflow && /context.{0,40}(?:length|limit|window)|too many tokens|prompt.{0,30}too long/i.test(error.message)) {
               retryingOverflow = true;
@@ -246,18 +249,20 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
             if (drops >= 3 || (error.status && ![502, 503, 504].includes(error.status))) throw error;
             drops++;
             await delay(5000, null, { signal });
+          } finally {
+            run.toolQueue = null;
           }
         }
 
         rounds++;
-        const calls = [...run.calls.values()].filter(({ name }) => name).map((call) => ({ ...call, id: call.id || 'call_' + token(), args: call.args || '{}' }));
+        const calls = [...run.calls].sort(([a], [b]) => a - b).map(([, call]) => call).filter(({ name }) => name);
+        for (const call of calls) {
+          call.id ||= 'call_' + token();
+          call.args ||= '{}';
+        }
         const work = run.submit ? calls.filter(({ name }) => !internalCall(name)) : calls;
         const submission = run.submit && !work.length && readSubmission(calls);
-        inProgress = {
-          text: run.submit ? '' : run.text, think: run.think, field: run.field,
-          defaultReasoningEffort: run.defaultReasoningEffort, calls: [],
-          usage: run.usage, ms: Date.now() - run.started,
-        };
+        inProgress = currentRound([]);
         if (submission) {
           inProgress.text = submission.answer;
           assistant.turnSummary = submission.summary;
@@ -285,7 +290,9 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
           inProgress.calls = work;
           run.liveCalls = work;
           liveChats.touch(run);
-          await execute(run, work, tools || []);
+          queue.finish(work);
+          await queue.settle();
+          signal.throwIfAborted();
         }
         recordRound(inProgress);
         inProgress = null;
@@ -311,7 +318,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         }
         recordRound(inProgress);
       } else if (run.text || run.think) {
-        recordRound({ text: run.submit ? '' : run.text, think: run.think, field: run.field, calls: [], usage: run.usage, ms: Date.now() - run.started });
+        recordRound(currentRound([]));
       } else checkpoint(run);
     } finally {
       liveChats.forget(run);

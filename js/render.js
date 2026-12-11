@@ -377,9 +377,10 @@ function renderThread() {
     const el = reuse ? liveMount.node : renderMessage(serverLiveMessage(c.id, m), mode, whole);
     if (reuse) updateSummaryBadge(el.querySelector('.msg-head'), m, mode, whole);
     if (reuse) reusedLive = true;
-    if (openRuns.has(m.id) && (!openRuns.get(m.id) || reuse || m.remoteLive)) {
+    if (openRuns.has(m.id)) {
       const run = el.querySelector(':scope > .msg-body > details.run');
-      if (run) run.open = true;
+      // Hosted progress marks the rendered fold live, not the saved message.
+      if (run && (!openRuns.get(m.id) || run.classList.contains('live'))) run.open = true;
     }
     if (dimmed.has(m.id) || summarized.has(m.id)) el.classList.add('compacted');
     turn.appendChild(el);
@@ -887,7 +888,7 @@ function renderMessage(m, mode, whole = null) {
 
   if (m.role === 'toolmsg') {
     body.appendChild(toolItem({ name: m.name, args: '{}', result: m.content, isError: m.isError }, true));
-  } else if (m.rounds?.length) {
+  } else if (m.rounds?.length || m.remoteLive) {
     paintRounds(body, m, mode, whole);
     // the tool loop hit its round limit here — the last tool results were never answered
     if (m.capped) body.appendChild(roundsCapNote(m.capped, isLastAssistant(m)));
@@ -1115,21 +1116,46 @@ function runFold(m, calls, skipTextIdx, fill) {
   return box;
 }
 
-function paintRunSummary(box, m, calls) {
+function paintRunSummary(box, m, calls, paintStats) {
   const live = !!m.remoteLive;
   box.classList.toggle('live', live);
   const head = box.firstElementChild;
   const icon = head.querySelector('.ticon i');
   const iconClass = live ? 'ri-loader-4-line' : 'ri-history-line';
   if (icon.className !== iconClass) icon.className = iconClass;
-  const bits = [];
-  if (live) bits.push(`Working… ${fmtDur(m.ms)}`);
-  else if (m.ms > 0) bits.push(`Completed in ${fmtDur(m.ms)}`);
-  if (calls.length) bits.push(`${calls.length} tool ${calls.length === 1 ? 'call' : 'calls'}`);
-  if (!bits.length) bits.push('Reasoning'); // thinking-only turn, no time recorded
   const label = head.querySelector('.tlabel');
+  if (live && Number.isFinite(m.liveStartedAt)) {
+    mirroredRunClocks.set(box, { label, startedAt: m.liveStartedAt, calls: calls.length, paintStats });
+    if (!mirroredRunTimer) mirroredRunTimer = setInterval(tickMirroredRunClocks, 1000);
+  } else mirroredRunClocks.delete(box);
+  paintRunLabel(label, live, live && Number.isFinite(m.liveStartedAt) ? Date.now() - m.liveStartedAt : m.ms, calls.length);
+}
+
+function paintRunLabel(label, live, ms, count) {
+  const bits = [];
+  if (live) bits.push(`Working… ${fmtDur(ms)}`);
+  else if (ms > 0) bits.push(`Completed in ${fmtDur(ms)}`);
+  if (count) bits.push(`${count} tool ${count === 1 ? 'call' : 'calls'}`);
+  if (!bits.length) bits.push('Reasoning');
   const text = bits.join(' · ');
   if (label.textContent !== text) setText(label, text);
+}
+
+const mirroredRunClocks = new Map();
+let mirroredRunTimer = 0;
+function tickMirroredRunClocks() {
+  const now = Date.now();
+  for (const [box, { label, startedAt, calls, paintStats }] of mirroredRunClocks) {
+    if (!box.isConnected || !box.classList.contains('live')) mirroredRunClocks.delete(box);
+    else {
+      paintRunLabel(label, true, now - startedAt, calls);
+      paintStats?.(now);
+    }
+  }
+  if (!mirroredRunClocks.size) {
+    clearInterval(mirroredRunTimer);
+    mirroredRunTimer = 0;
+  }
 }
 
 const roundViews = new WeakMap();
@@ -1193,15 +1219,33 @@ function paintRounds(body, m, mode, whole) {
     const stats = settings.showTurnStats && statsLine(round.usage, round.ms);
     if (stats) block(work, `stats:${i}`, stats, () => make('turn-stats'), (node) => setText(node, stats));
   });
-  const stats = settings.showStats && (m.usage || m.ms) && statsLine(m.usage, m.ms);
-  if (stats) block(outside, 'total', stats, () => make('msg-stats'), (node) => setText(node, 'total · ' + stats));
+  const liveRound = m.liveRound;
+  if (settings.showTurnStats && liveRound) block(outside, `stats:${liveRound.index}`, null, () => make('turn-stats'), () => {});
+  const stats = settings.showStats && (m.usage || m.ms || liveRound) && statsLine(m.usage, m.ms);
+  if (settings.showStats && (stats || liveRound)) block(outside, 'total', liveRound ? null : stats, () => make('msg-stats'), (node) => setText(node, 'total · ' + stats));
+  const paintLiveStats = liveRound && ((now) => {
+    const ms = liveRound.startedAt == null ? liveRound.ms : now - liveRound.startedAt;
+    const estimate = outputTokens(liveRound.usage) == null ? Math.ceil(liveRound.chars / CPT) : 0;
+    const round = blocks.get(`stats:${liveRound.index}`)?.node;
+    const total = blocks.get('total')?.node;
+    if (round) {
+      const line = statsLine(liveRound.usage, ms, estimate, 0);
+      if (round.textContent !== line) setText(round, line);
+    }
+    if (total) {
+      const usage = sumGenerationUsage(m.usage, liveRound.usage);
+      const line = 'total · ' + statsLine(usage, (m.ms || 0) + ms, estimate, 0);
+      if (total.textContent !== line) setText(total, line);
+    }
+  });
+  paintLiveStats?.(Date.now());
   for (const [key, { node }] of previous?.blocks || []) {
     if (!blocks.has(key)) node.remove();
   }
 
-  const run = hasWork ? previous?.run || runFold(m, calls) : null;
+  const run = hasWork || m.remoteLive ? previous?.run || runFold(m, calls) : null;
   if (run) {
-    if (run === previous?.run) paintRunSummary(run, m, calls);
+    if (run === previous?.run || paintLiveStats) paintRunSummary(run, m, calls, paintLiveStats);
     placeRoundNodes(run.lastElementChild, folded);
     if (m.remoteLive && run.open) followLatestThinking(run);
     outside.unshift(run);
@@ -1242,6 +1286,10 @@ function toolsSection(m) {
 }
 
 const compactArgs = (args) => (args && args !== '{}' ? String(args).replace(/\s+/g, ' ').trim() : '');
+const toolState = (tc, stopped) => tc.isError || (stopped && tc.result == null) ? 'fail'
+  : tc.result != null ? 'ok' : tc.phase === 'running' ? 'running' : 'preparing';
+const toolPendingText = (tc, stopped) => stopped ? 'The call did not return a result.'
+  : tc.phase === 'running' ? 'Running…' : tc.phase === 'queued' ? 'Waiting to start…' : 'Receiving input from the model…';
 
 const kv = (label, text, cls) => {
   const row = document.createElement('div');
@@ -1259,12 +1307,10 @@ function toolItem(tc, bare, stopped) {
   // collapsed preview: the input arguments (compacted), or the first line of the output
   const argPreview = compactArgs(tc.args);
   const preview = argPreview || (tc.result != null ? firstLine(tc.result, 70) : '');
-  // a call with no result is "running" only while the run is live; replayed from
-  // history it can never finish — say so instead of waiting forever
-  const state = tc.isError ? 'error' : tc.result == null ? (stopped ? 'stopped' : 'running') : 'ok';
+  const state = toolState(tc, stopped);
   head.innerHTML = `<code>${esc(tc.name || 'tool')}</code>` +
     (preview ? `<span class="tval">${esc(preview.slice(0, 90))}${preview.length > 90 ? '…' : ''}</span>` : '') +
-    (bare ? '' : `<span class="badge${tc.isError ? ' err' : ''}">${state}</span>`);
+    (bare ? '' : `<span class="badge${state === 'fail' ? ' err' : ''}">${state}</span>`);
   const pinId = tc.name === 'canvas__pin_version' && typeof tc.result === 'string' ? /^Pinned\s+(\S+)/.exec(tc.result)?.[1] : '';
   if (!tc.isError && tc.result != null && ((tc.id && ['canvas__create', 'canvas__edit'].includes(tc.name)) || pinId)) {
     const session = chat()?.id;
@@ -1281,7 +1327,7 @@ function toolItem(tc, bare, stopped) {
   else if (!bare) {
     const p = document.createElement('div');
     p.className = 'kv out running';
-    p.innerHTML = `<span>output</span><pre>${stopped ? 'no result — the run was interrupted before this call returned' : 'running…'}</pre>`;
+    p.innerHTML = `<span>output</span><pre>${toolPendingText(tc, stopped)}</pre>`;
     item.appendChild(p);
   }
   // rendered images (canvas__render): shown inside the card, click to open full size
@@ -1511,7 +1557,8 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
   let thinkBox = null, thinkText = null, thinkVal = null;
   let pendingThinking = '', thinkingFrame = 0;
   let runBox = null, runInner = null;         // the live fold holding the work done so far
-  let runTicker = 0, runStarted = 0;
+  let runTicker = 0;
+  const runStarted = Date.now() - completedMs;
   let raf = 0;
   const cards = new Map();                    // tool_call id → its live card
   // one typing indicator for the whole mount: recreating it on every delta (it
@@ -1583,7 +1630,6 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
     runBox.innerHTML = '<summary><span class="ticon"><i class="ri-loader-4-line"></i></span>' +
       '<span class="tlabel">Working…</span></summary><div class="run-inner"></div>';
     runInner = runBox.querySelector('.run-inner');
-    runStarted = Date.now();
     // whatever already streamed takes its place inside the fold, in the order it
     // happened, so nothing jumps when the turn ends and the thread is rebuilt
     for (const el of [...body.children]) {
@@ -1619,7 +1665,6 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
       const summary = runBox.querySelector('summary');
       runBox.classList.add('live');
       summary.querySelector('.ticon i').className = 'ri-loader-4-line';
-      runStarted = Date.now();
       runTicker = setInterval(paintRun, 1000);
       paintRun();
     }
@@ -1627,6 +1672,7 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
     seg.className = 'content';
     appendSegment();
     segStart = m.content.length;
+    ensureRun();
   }
   const statsTicker = setInterval(paintStats, 250);
   paintStats();
@@ -1729,9 +1775,7 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
         const icon = runBox.querySelector('summary .ticon i');
         if (icon) icon.className = 'ri-history-line';
         const n = runInner.querySelectorAll(':scope > .tool-item').length;
-        const bits = [`Completed in ${fmtDur(Date.now() - runStarted)}`];
-        if (n) bits.push(`${n} tool ${n === 1 ? 'call' : 'calls'}`);
-        setText(runBox.querySelector('summary .tlabel'), bits.join(' · '));
+        paintRunLabel(runBox.querySelector('summary .tlabel'), false, m.ms, n);
       }
     },
 
@@ -1801,7 +1845,15 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
       scroll();
       let done = false; // set when the call returned — a card still pending never ran
       const h = {
-        bind(next) { tc = next; updateToolArgs(item, tc); return h; },
+        bind(next) {
+          tc = next;
+          updateToolArgs(item, tc);
+          if (!done && tc.result == null) {
+            setText(item.querySelector('.badge'), toolState(tc));
+            setText(item.querySelector('.kv.out pre'), toolPendingText(tc));
+          }
+          return h;
+        },
         args(a) { tc.args = a; updateToolArgs(item, tc); },
         element: () => item,
         isDone: () => done,
