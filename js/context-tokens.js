@@ -176,6 +176,7 @@ async function countWithTokenizer(p, tok, field, send, readCount) {
     if ([400, 409, 413, 422, 429].includes(response.status)) return null;
     if (!response.ok) throw new Error('Tokenizer HTTP ' + response.status);
     const count = readCount(await response.json());
+    if (count === null) return null;
     if (!Number.isFinite(count)) throw new Error('Invalid tokenizer response');
     return count;
   };
@@ -355,7 +356,7 @@ export async function requestTokens(messages, tools, p) {
       if (t.model) body.model = t.model;
       const n = await countWithTokenizer(p, t, 'countUrl', (url) => (
         providerFetch(url, body, { headers: headers(p), provider: p })
-      ), wholeTokenCount);
+      ), (result) => result?.exact === false ? null : wholeTokenCount(result));
       if (n === null) return null;
       if (reqCache.size >= REQ_CACHE_MAX) reqCache.delete(reqCache.keys().next().value);
       reqCache.set(key, n);

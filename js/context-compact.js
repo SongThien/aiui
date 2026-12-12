@@ -9,9 +9,24 @@ import { apiBase, headers, readSse } from './chat.js';
 import { dismiss, notify, toast } from './util.js';
 import { CPT, anchoredEstimate, armTokens, estimate, requestTokens, scaledEstimate } from './context-tokens.js';
 import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput } from './context-history.js';
+import { compactingRounds, compactingTurns } from './context-inspection.mjs';
+import { paintCompactionProgress } from './render.js';
 
 export { KEEP_ROUNDS } from './compaction-policy.mjs';
 const KEEP_TOOL_TURNS = 2;
+const compactionTargets = new WeakMap();
+export const localCompactionTarget = (chat) => compactionTargets.get(chat);
+
+async function withCompactionTarget(c, label, task) {
+  compactionTargets.set(c, label);
+  paintCompactionProgress(c, label);
+  try {
+    return await task();
+  } finally {
+    compactionTargets.delete(c);
+    paintCompactionProgress(c);
+  }
+}
 
 /* How many of the freshest tool rounds a fold leaves verbatim. Raising it keeps
    the model's own recent tool work word-for-word — at the cost of a deeper fold
@@ -174,7 +189,8 @@ async function summarizeStrippedTurns(c, p, caps, limit, used, tools, signal, om
   signal?.throwIfAborted();
   const { ids, maxChars, maxTokens } = plan;
   const prompt = useStoredPrompt(strippedSummaryPrompt(history, ids, maxChars, maxTokens, false, prefs.compactMode), c, p, { kind: 'stripped-summary', ...plan });
-  const text = (await askOnce(prompt, p, maxTokens, prefs.samplingMode, signal, { limitOutput: true }))?.trim();
+  const text = (await withCompactionTarget(c, compactingTurns(history, ids), () =>
+    askOnce(prompt, p, maxTokens, prefs.samplingMode, signal, { limitOutput: true })))?.trim();
   signal?.throwIfAborted();
   if (!text) throw new Error('The model returned an empty summary.');
   if (c.strippedSummary !== previous || c.messages.at(-1)?.id !== lastMessage) return false;
@@ -209,7 +225,8 @@ async function compactRounds(c, p, a, { generate = false, keep = rawRounds(c), f
   if (generate) {
     let text;
     try {
-      text = await createRoundsSummary(c, p, a, from, upto, signal);
+      const label = compactingRounds(c, a, from, upto, { numberedTurn: !chatHistoryOffset(c) });
+      text = await withCompactionTarget(c, label, () => createRoundsSummary(c, p, a, from, upto, signal));
       signal?.throwIfAborted();
     } catch (err) {
       signal?.throwIfAborted();

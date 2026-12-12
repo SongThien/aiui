@@ -3,6 +3,7 @@ const https = require('node:https');
 const { randomBytes } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { fail, validId } = require('./server-workspace');
+const { checkProviderResponseSize } = require('./server-live-chat');
 
 const token = () => randomBytes(12).toString('hex');
 
@@ -34,13 +35,17 @@ async function complete(prompt, body, signal, live, runs) {
   });
   const json = /application\/json/i.test(response.headers['content-type'] || '');
   const ok = response.statusCode >= 200 && response.statusCode < 300;
+  const streaming = ok && !json;
   const parts = [];
   let size = 0;
   for await (const bytes of response) {
-    size += bytes.length;
-    if (size > 12 * 1024 * 1024) throw fail(413, 'Provider response is too large');
-    if (ok && !json) runs.data(live, bytes);
-    else parts.push(bytes);
+    if (streaming) {
+      runs.data(live, bytes);
+    } else {
+      size += bytes.length;
+      checkProviderResponseSize(size);
+      parts.push(bytes);
+    }
   }
   if (!ok) throw fail(response.statusCode, 'HTTP ' + response.statusCode + ' — ' + Buffer.concat(parts).toString().slice(0, 400));
   if (json) runs.finishJson(live, Buffer.concat(parts));

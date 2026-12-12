@@ -348,6 +348,11 @@ body.run-active .msg-head .act .cont { display: none; }
 .typing { display: inline-flex; gap: 4px; padding: 6px 0; }
 .typing i { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-faint); animation: blink 1.3s infinite; }
 .typing i:nth-child(2) { animation-delay: .2s; } .typing i:nth-child(3) { animation-delay: .4s; }
+.round-heading { display: flex; gap: 6px; align-items: center; color: var(--fg-faint); font-size: 12px; }
+.round-heading-raw { padding-inline-start: 6px; }
+.round-delete:hover { color: var(--danger); }
+body.run-active :is(.round-delete, .round-heading-raw) { display: none; }
+.compaction-progress { color: var(--warn); font-size: 12px; }
 @keyframes blink { 0%, 60%, 100% { opacity: .25; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-3px); } }
 
 /* ------------------------- context usage markers ------------------------- */

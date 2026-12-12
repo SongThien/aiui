@@ -19,6 +19,9 @@ import { requiresSpeech, speechForSubmission } from './tts-config.mjs';
 import { messageSpeech, playSpeech } from './tts.js';
 import { allowSubmission, internalCall, internalPrefix, readSubmission, submissionReminder, submissionToolFor } from './submission.mjs';
 import { askOnce, calibrate, contextFor, ctxStats, isOverflow, prefetchChat, resetContextStats } from './context.js';
+import { compactionInFlight } from './context-compact.js';
+import { retainCompactionAfterRoundCut } from './compaction-policy.mjs';
+import { hasRoundContent } from './context-inspection.mjs';
 import { readGenerationUsage, sumGenerationUsage } from './generation-stats.mjs';
 import { onSync, post, syncSupported } from './sync.js';
 import { createToolQueue } from './tool-queue.mjs';
@@ -1284,26 +1287,50 @@ function clearRewoundSummary(chat, from) {
 function findSteering(c, id) {
   for (const [messageIndex, assistant] of c.messages.entries()) {
     const roundIndex = assistant.rounds?.findIndex((round) => round.calls?.[0]?.steering?.id === id) ?? -1;
-    if (roundIndex >= 0) return { assistant, messageIndex, roundIndex, request: assistant.rounds[roundIndex].calls[0].steering };
+    if (roundIndex >= 0) return { messageIndex, roundIndex, request: assistant.rounds[roundIndex].calls[0].steering };
   }
   return null;
 }
 
-async function rewindSteering(c, { assistant, messageIndex, roundIndex, request }, text) {
-  await canvasRewind(request.id, c.id);
+function truncateAssistantRounds(c, messageIndex, roundIndex) {
   clearRewoundSummary(c, messageIndex);
-  c.messages = c.messages.slice(0, messageIndex + 1);
-  assistant.rounds = assistant.rounds.slice(0, roundIndex);
+  const original = c.messages[messageIndex];
+  const assistant = { ...original, rounds: original.rounds.slice(0, roundIndex) };
   assistant.toolCalls = assistant.rounds.flatMap((round) => round.calls || []);
   assistant.content = assistant.rounds.map((round) => round.text || '').join('');
   assistant.thinking = assistant.rounds.map((round) => round.think || '').join('');
   assistant.thinkField = assistant.rounds.findLast((round) => round.field)?.field;
   assistant.usage = assistant.rounds.reduce((usage, round) => sumGenerationUsage(usage, round.usage), null);
   assistant.ms = assistant.rounds.reduce((ms, round) => ms + (round.ms || 0), 0);
+  retainCompactionAfterRoundCut(assistant);
   for (const key of [
-    'contextStripped', 'contextFold', 'contextResumeFrom', 'contextAnswerOnly', 'earlySummary', 'roundsFrom',
-    'turnSummary', 'hostedContextTrim', 'hostedTrimRounds', 'capped', 'aborted', 'runError', 'steeringMessageId',
+    'contextStripped', 'hostedContextTrim', 'hostedTrimRounds',
+    'awaiting', 'capped', 'aborted', 'runError', 'steeringMessageId',
   ]) delete assistant[key];
+  c.messages = [...c.messages.slice(0, messageIndex), assistant];
+  return assistant;
+}
+
+function deleteFromRound(id, roundIndex) {
+  const c = chat();
+  if (!c || turnInFlight(c.id) || compactionInFlight(c)) {
+    toast('Wait for the current run or compaction to finish.', 'warn');
+    return;
+  }
+  const messageIndex = c.messages.findIndex((m) => m.id === id && m.role === 'assistant');
+  const round = c.messages[messageIndex]?.rounds?.[roundIndex];
+  if (!hasRoundContent(round) || round.calls?.[0]?.steering) return;
+  truncateAssistantRounds(c, messageIndex, roundIndex);
+  resetContextStats(c);
+  dismiss('rounds');
+  saveChats();
+  renderThread();
+  renderHints();
+}
+
+async function rewindSteering(c, { messageIndex, roundIndex, request }, text) {
+  await canvasRewind(request.id, c.id);
+  const assistant = truncateAssistantRounds(c, messageIndex, roundIndex);
   if (text != null && (text || request.files?.length)) {
     const user = { ...request, content: text };
     if (apiBase(prov(c))) {
@@ -1389,4 +1416,4 @@ async function editMessage(id, text) {
   }
 }
 
-export { apiBase, continueChat, deleteUserMessage, editMessage, headers, readSse, regenerate, renderFollowUps, run, runInjected, send, stopRun, streamCompletion, TITLE_DEFAULT_PROMPT, turnInFlight };
+export { apiBase, continueChat, deleteFromRound, deleteUserMessage, editMessage, headers, readSse, regenerate, renderFollowUps, run, runInjected, send, stopRun, streamCompletion, TITLE_DEFAULT_PROMPT, turnInFlight };

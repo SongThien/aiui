@@ -219,10 +219,11 @@ export function peek(c, p = prov(c), tools = []) {
     const round = serverRoundContext(c.id, msg?.id);
     const exactInput = inputTokens(round?.usage) ?? (round?.context?.exact ? round.context.used : null);
     const used = exactInput ?? round?.context?.used;
-    if (used == null) return { ...emptyStats, ...b, live: true, pending: true, compacting: round?.compacting };
+    const compacting = { compacting: round?.compacting, compactionTarget: round?.compactionTarget };
+    if (used == null) return { ...emptyStats, ...b, ...compacting, live: true, pending: true };
     return {
       ...emptyStats, ...b, used, exact: exactInput != null,
-      live: true, hosted: true, compacting: round?.compacting,
+      ...compacting, live: true, hosted: true,
       pct: contextPercent(used, b.window),
     };
   }

@@ -1,7 +1,8 @@
 /* Chat list + message thread rendering. */
 import { activeId, busy, capsOf, chat, chats, chatHistoryOffset, flushServerChats, loadOlderChatTurns, deleteChat, isRemoteRunning, prov, requestPrefs, running, saveChats, serverLiveMessage, serverManagedRun, settings, switchChat } from './state.js';
-import { continueChat, deleteUserMessage, editMessage, regenerate, send } from './chat.js';
+import { continueChat, deleteFromRound, deleteUserMessage, editMessage, regenerate, send } from './chat.js';
 import { compact, lastHostedPrompt, peek, peekAsync, scaleFactor } from './context.js';
+import { localCompactionTarget } from './context-compact.js';
 import { CPT } from './prompt-estimate.mjs';
 import { inputTokens, outputTokens, sumGenerationUsage } from './generation-stats.mjs';
 import { activeTools, mcpTools } from './mcp.js';
@@ -15,7 +16,7 @@ import { mediaIcon, mediaLinks, mediaOpen, mediaUrl } from './media.js';
 import { mediaInfo } from './media-store.js';
 import { api, serverMode } from './server-api.js';
 import { assistantContext, checkpointIndex, nativeVideoEnabled, strippedMessageIds } from './prompt-data.mjs';
-import { contextLabels, contextRoundKind } from './context-inspection.mjs';
+import { contextLabels, contextRoundKind, contextSummaryNumbers, hasRoundContent } from './context-inspection.mjs';
 import { openContextPanel } from './context-panel.js';
 import { CHAT_PAGE_TURNS, startsChatTurn } from './chat-window.mjs';
 import { autoGrow, closeMobileSidebar } from './main.js';
@@ -286,9 +287,11 @@ function showContext(c, selection) {
         target.open = true;
       }
       if (round != null) {
-        const marker = target.querySelector('[data-context-round="' + round + '"]');
+        const marker = target.querySelector('[data-round-index="' + round + '"], [data-context-round="' + round + '"]');
         if (marker) {
-          marker.closest('.run').open = true;
+          const fold = marker.closest('.run');
+          if (fold) fold.open = true;
+          marker.tabIndex = -1;
           return marker;
         }
       }
@@ -376,6 +379,7 @@ function renderThread() {
   const wholeOf = (m) => (dimmed.has(m.id) && c.summary) || (summarized.has(m.id) && c.strippedSummary?.text) ? 'summary'
     : dimmed.has(m.id) || summarized.has(m.id) || m.contextStripped ? 'omitted' : null;
   const mode = requestPrefs(c).compactMode;
+  const summaryNumbers = contextSummaryNumbers(c, mode, upto, summarized);
   let reusedLive = false;
   let turn = null;
   let steeringOwner = null;
@@ -393,7 +397,9 @@ function renderThread() {
     const owner = canJoinReply(m) ? steeringOwner : null;
     const reuse = liveMount?.msgId === m.id && !cards.length;
     const whole = wholeOf(m);
-    const el = reuse ? liveMount.node : renderMessage(serverLiveMessage(c.id, m), mode, whole, c.id, cards);
+    const summaryKey = dimmed.has(m.id) && c.summary ? 'checkpoint'
+      : summarized.has(m.id) && c.strippedSummary?.text ? 'stripped' : 'rounds:' + m.id;
+    const el = reuse ? liveMount.node : renderMessage(serverLiveMessage(c.id, m), mode, whole, c.id, cards, summaryNumbers.get(summaryKey));
     for (const card of el.querySelectorAll('.steering-item')) {
       if (openSteering.has(card.dataset.mid)) card.open = true;
     }
@@ -449,7 +455,7 @@ function renderLiveProgress(chatId, msgId) {
   if (saved?.id !== msgId || !view) return false;
   const m = serverLiveMessage(chatId, saved);
   if (!m.remoteLive || view.frame !== liveReplyFrame(m)) return false;
-  paintRounds(body, m, requestPrefs(c).compactMode, view.whole);
+  paintRounds(body, m, requestPrefs(c).compactMode, view.whole, [], view.summaryNumber);
   rePin();
   return true;
 }
@@ -683,7 +689,26 @@ async function refreshTokenHint(c, p, tools) {
   } catch { /* the synchronous paint stands */ }
 }
 
+function paintCompactionProgress(c, target = localCompactionTarget(c)) {
+  const inner = $('thread').querySelector('.thread-inner');
+  if (!c || chat() !== c || inner?.dataset.chatId !== c.id) return;
+  let status = inner.querySelector(':scope > .compaction-progress');
+  if (!target) {
+    status?.remove();
+    return;
+  }
+  if (!status) {
+    status = document.createElement('div');
+    status.className = 'compaction-progress';
+    status.setAttribute('role', 'status');
+    inner.appendChild(status);
+  }
+  const label = 'Compacting ' + target + '…';
+  if (status.textContent !== label) status.textContent = label;
+}
+
 function paintTokenHint(c, s) {
+  paintCompactionProgress(c, s.compactionTarget);
   paintContextWarning(c, s);
   const el = $('tokenHint');
   const msgs = `${c?.messages.length || 0} messages`;
@@ -900,7 +925,7 @@ function steeringItem(m, whole, open) {
   return card;
 }
 
-function renderMessage(m, mode, whole = null, chatId = chat()?.id, steeringCards = []) {
+function renderMessage(m, mode, whole = null, chatId = chat()?.id, steeringCards = [], summaryNumber) {
   const tool = m.role === 'toolmsg' || m.steering;
   const editable = m.role === 'user' || m.steering;
   const wrap = document.createElement('div');  wrap.className = 'msg ' + (tool ? 'tool' : m.role) + (m.canvasEdit ? ' canvas-edit' : '');
@@ -924,12 +949,11 @@ function renderMessage(m, mode, whole = null, chatId = chat()?.id, steeringCards
     b.title = 'You edited the canvas document — this turn is not sent until you send a message';
     head.appendChild(b);
   }
-  if (m.remoteLive) {
+  if (m.remoteLive && !m.serverLive) {
     const b = document.createElement('span');
     b.className = 'badge hint';
-    b.textContent = m.serverLive ? 'running on server' : 'running in another tab';
-    b.title = m.serverLive ? 'This response is updating live from the server.'
-      : 'This response is streaming in another tab of this browser — it is mirrored here as it arrives.';
+    b.textContent = 'running in another tab';
+    b.title = 'This response is streaming in another tab of this browser — it is mirrored here as it arrives.';
     head.appendChild(b);
   }
   if (m.role !== 'toolmsg') {
@@ -977,7 +1001,7 @@ function renderMessage(m, mode, whole = null, chatId = chat()?.id, steeringCards
   if (m.role === 'toolmsg') {
     body.appendChild(toolItem({ name: m.name, args: '{}', result: m.content, isError: m.isError }, true));
   } else if (m.rounds?.length || m.remoteLive) {
-    paintRounds(body, m, mode, whole, steeringCards);
+    paintRounds(body, m, mode, whole, steeringCards, summaryNumber);
     // the tool loop hit its round limit here — the last tool results were never answered
     if (m.capped) body.appendChild(roundsCapNote(m.capped, isLastAssistant(m)));
     else if (m.awaiting) {
@@ -1262,13 +1286,45 @@ function tickMirroredRunClocks() {
 }
 
 const roundViews = new WeakMap();
+function typingIndicator() {
+  const el = document.createElement('span');
+  el.className = 'typing';
+  el.setAttribute('aria-hidden', 'true');
+  el.innerHTML = '<i></i><i></i><i></i>';
+  return el;
+}
+
 // The header, attachments and run-limit controls are rendered outside paintRounds.
 const liveReplyFrame = (m) => JSON.stringify([
   m.serverLive, m.steering, m.files, m.capped, m.awaiting, m.contextStripped,
   m.contextFold, m.contextAnswerOnly, m.contextResumeFrom, m.turnSummary, m.earlySummary, m.roundsFrom,
 ]);
 
-function paintRounds(body, m, mode, whole, steeringCards = []) {
+function roundContextLabel(number, kind, summaryNumber) {
+  return 'Round ' + number + ' · ' + (kind === 'summary' && summaryNumber ? 'Summary #' + summaryNumber : contextLabels[kind]);
+}
+
+function roundHeading(m, index, number, kind, summaryNumber, deletable) {
+  const row = document.createElement('div');
+  row.className = 'round-heading';
+  row.dataset.roundIndex = index;
+  const title = 'Round ' + number;
+  if (kind === 'raw') {
+    row.classList.add('round-heading-raw');
+    row.textContent = title;
+  } else {
+    row.appendChild(contextLink(roundContextLabel(number, kind, summaryNumber), m.id, undefined, index));
+  }
+  if (deletable) {
+    const label = 'Delete from ' + title;
+    row.appendChild(messageAction('delete-bin-line', label, label, () => {
+      if (confirm('Delete ' + title + ' and all chat content after it?')) deleteFromRound(m.id, index);
+    }, 'icon-btn round-delete'));
+  }
+  return row;
+}
+
+function paintRounds(body, m, mode, whole, steeringCards, summaryNumber) {
   const previous = roundViews.get(body);
   const anchor = previous?.anchor || body.lastElementChild; // header or attachments
   const blocks = new Map();
@@ -1296,11 +1352,23 @@ function paintRounds(body, m, mode, whole, steeringCards = []) {
   const context = whole ? null : assistantContext(m, mode);
   let number = 0;
   m.rounds.forEach((round, i) => {
-    if (round.calls?.length && (whole || context)) {
-      const label = 'Round ' + (++number) + ' · ' + contextLabels[whole || contextRoundKind(context, i)];
-      block(work, 'context:' + i, label, () => contextLink(label, m.id, undefined, i), (marker) => setText(marker, label));
+    const thinking = round.think?.trim();
+    const textList = hasWork && i === finalIdx ? outside : work;
+    if (hasRoundContent(round)) {
+      number++;
+      const kind = whole || contextRoundKind(context, i);
+      const hasHeading = hasWork || m.rounds.length > 1;
+      const deletable = !m.remoteLive && !round.calls?.[0]?.steering;
+      if (hasHeading && (kind !== 'raw' || deletable)) {
+        const label = roundContextLabel(number, kind, summaryNumber);
+        const headingList = thinking || round.calls?.length ? work : textList;
+        block(headingList, 'context:' + i, label, () => roundHeading(m, i, number, kind, summaryNumber, deletable), (row) => {
+          const link = row.querySelector('.context-link');
+          if (link) setText(link, label);
+        });
+      }
     }
-    if (round.think?.trim()) {
+    if (thinking) {
       const effort = round.defaultReasoningEffort || '';
       block(work, `think:${i}:${effort}`, round.think, () => thinkingBox('', { effort }), (node) => {
         setText(node.querySelector('.tval'), firstLine(round.think));
@@ -1309,8 +1377,7 @@ function paintRounds(body, m, mode, whole, steeringCards = []) {
       });
     }
     if (round.text?.trim()) {
-      const list = hasWork && i === finalIdx ? outside : work;
-      block(list, `text:${i}`, round.text, () => make('content'), (node) => paintInto(node, md(round.text)));
+      block(textList, `text:${i}`, round.text, () => make('content'), (node) => paintInto(node, md(round.text)));
     }
     (round.calls || []).forEach((tc, j) => {
       const stopped = !liveNow(m);
@@ -1328,6 +1395,7 @@ function paintRounds(body, m, mode, whole, steeringCards = []) {
   if (settings.showTurnStats && liveRound) block(outside, `stats:${liveRound.index}`, null, () => make('turn-stats'), () => {});
   const stats = settings.showStats && (m.usage || m.ms || liveRound) && statsLine(m.usage, m.ms);
   if (settings.showStats && (stats || liveRound)) block(outside, 'total', liveRound ? null : stats, () => make('msg-stats'), (node) => setText(node, 'total · ' + stats));
+  if (m.remoteLive) block(outside, 'typing', null, typingIndicator, () => {});
   const paintLiveStats = liveRound && ((now) => {
     const ms = liveRound.startedAt == null ? liveRound.ms : now - liveRound.startedAt;
     const estimate = outputTokens(liveRound.usage) == null ? Math.ceil(liveRound.chars / CPT) : 0;
@@ -1356,7 +1424,7 @@ function paintRounds(body, m, mode, whole, steeringCards = []) {
     outside.unshift(run);
   } else previous?.run?.remove();
   placeRoundNodes(body, outside, anchor);
-  if (m.remoteLive) roundViews.set(body, { anchor, blocks, run, whole, frame: liveReplyFrame(m) });
+  if (m.remoteLive) roundViews.set(body, { anchor, blocks, run, whole, summaryNumber, frame: liveReplyFrame(m) });
 }
 
 function placeRoundNodes(parent, nodes, after = null) {
@@ -1642,7 +1710,10 @@ function renderFiles(files) {
    segment → ..., so the bubble reads like the model actually worked. */
 function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
   const c = chats.find((item) => item.id === chatId);
-  const node = renderMessage(m, requestPrefs(c).compactMode, null, chatId);
+  const initialMode = requestPrefs(c).compactMode;
+  const summaryKey = 'rounds:' + m.id;
+  let summaryNumber = c && contextSummaryNumbers(c, initialMode).get(summaryKey);
+  const node = renderMessage(m, initialMode, null, chatId, [], summaryNumber);
   liveMounts.set(chatId, { msgId: m.id, node });
   if (activeId === chatId) {
     const inner = $('thread').querySelector('.thread-inner');
@@ -1672,9 +1743,7 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
   const cards = new Map();                    // tool_call id → its live card
   // one typing indicator for the whole mount: recreating it on every delta (it
   // used to be part of seg.innerHTML) restarted its blink animation each frame
-  const typingEl = document.createElement('span');
-  typingEl.className = 'typing';
-  typingEl.innerHTML = '<i></i><i></i><i></i>';
+  const typingEl = typingIndicator();
 
   const scroll = () => { if (activeId === chatId && node.isConnected) pinToBottom(box); };
   const paintStats = () => {
@@ -1821,19 +1890,28 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
       updateSummaryBadge(body.querySelector('.msg-head'), m, mode);
       if (!runInner) return;
       const context = assistantContext(m, mode);
-      const markers = new Map([...runInner.querySelectorAll(':scope > [data-context-round]')].map((marker) => [Number(marker.dataset.contextRound), marker]));
+      const nextNumber = c && contextSummaryNumbers(c, mode).get(summaryKey);
+      if (summaryNumber !== nextNumber && activeId === chatId) renderThread();
+      summaryNumber = nextNumber;
+      const markers = new Map([...runInner.querySelectorAll(':scope > [data-context-round], :scope > .round-heading > [data-context-round]')]
+        .map((marker) => [Number(marker.dataset.contextRound), marker]));
       let number = 0;
       m.rounds.forEach((round, i) => {
-        if (!context || !round.calls?.length) return;
-        const label = 'Round ' + (++number) + ' · ' + contextLabels[contextRoundKind(context, i)];
-        const firstCard = cards.get(round.calls[0].id)?.element();
-        if (!firstCard) return;
-        const marker = markers.get(i) || contextLink(label, m.id, undefined, i, chatId);
+        if (!context || !hasRoundContent(round)) return;
+        number++;
+        const kind = contextRoundKind(context, i);
+        if (kind === 'raw') return;
+        const label = roundContextLabel(number, kind, summaryNumber);
+        const firstCard = cards.get(round.calls?.[0]?.id)?.element();
+        const existing = markers.get(i);
+        if (!firstCard && !existing) return;
+        const marker = existing || contextLink(label, m.id, undefined, i, chatId);
         setText(marker, label);
-        if (marker.nextElementSibling !== firstCard) firstCard.before(marker);
+        const row = marker.closest('.round-heading') || marker;
+        if (firstCard && row.nextElementSibling !== firstCard) firstCard.before(row);
         markers.delete(i);
       });
-      for (const marker of markers.values()) marker.remove();
+      for (const marker of markers.values()) (marker.closest('.round-heading') || marker).remove();
     },
     stream() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; paint(); }); },
 
@@ -2121,4 +2199,4 @@ function renderHints() {
   void busy;
 }
 
-export { displayMessages, doCompact, mountMessage, releaseLiveMount, renderChatList, renderFiles, renderHints, renderLiveProgress, renderMessage, renderThread, renderTokenHint, roundsCapNote, roundsContinuePrompt, setStickToBottom, showToolError, thinkingBox, toolItem, toolsSection };
+export { displayMessages, doCompact, mountMessage, paintCompactionProgress, releaseLiveMount, renderChatList, renderFiles, renderHints, renderLiveProgress, renderMessage, renderThread, renderTokenHint, roundsCapNote, roundsContinuePrompt, setStickToBottom, showToolError, thinkingBox, toolItem, toolsSection };

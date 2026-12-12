@@ -1,4 +1,17 @@
 const { StringDecoder } = require('node:string_decoder');
+const { fail } = require('./server-workspace');
+
+const MAX_PROVIDER_RESPONSE_BYTES = 12 * 1024 * 1024;
+
+function checkProviderResponseSize(bytes) {
+  if (bytes > MAX_PROVIDER_RESPONSE_BYTES) throw fail(413, 'Provider response is too large');
+}
+
+function countOutput(run, ...parts) {
+  if (!run.managed) return;
+  for (const part of parts) run.outputBytes += Buffer.byteLength(String(part ?? ''));
+  checkProviderResponseSize(run.outputBytes);
+}
 
 // A detached completion can be saved only against the assistant snapshot that
 // produced it. If the browser already saved a newer snapshot, its write wins.
@@ -12,7 +25,7 @@ function liveChat(workspace, onChange) {
     const run = {
       chatId, id, assistant, noReasoning, submit, defaultReasoningEffort, managed, requireSpeech,
       started: Date.now(), decoder: new StringDecoder('utf8'), pending: '',
-      text: '', think: '', calls: new Map(), version: 0,
+      text: '', think: '', calls: new Map(), outputBytes: 0, version: 0,
     };
     run.turnStarted = run.started - (assistant.ms || 0);
     if (active.get(chatId)?.managed) return;
@@ -29,7 +42,7 @@ function liveChat(workspace, onChange) {
 
   function reset(run) {
     Object.assign(run, { started: Date.now(), decoder: new StringDecoder('utf8'), pending: '',
-      text: '', think: '', calls: new Map(), liveCalls: null, complete: false, usage: null, context: null, field: undefined,
+      text: '', think: '', calls: new Map(), outputBytes: 0, liveCalls: null, complete: false, usage: null, context: null, field: undefined,
       roundStarted: null, roundEnded: null });
     touch(run);
   }
@@ -38,7 +51,9 @@ function liveChat(workspace, onChange) {
     run.pending += run.decoder.write(bytes);
     let end;
     while ((end = run.pending.indexOf('\n')) >= 0) {
-      const line = run.pending.slice(0, end).trim();
+      const event = run.pending.slice(0, end);
+      if (run.managed) checkProviderResponseSize(Buffer.byteLength(event));
+      const line = event.trim();
       run.pending = run.pending.slice(end + 1);
       if (!line.startsWith('data:')) continue;
       const payload = line.slice(5).trim();
@@ -47,6 +62,7 @@ function liveChat(workspace, onChange) {
       try { chunk = JSON.parse(payload); } catch { continue; }
       append(run, chunk);
     }
+    if (run.managed) checkProviderResponseSize(Buffer.byteLength(run.pending));
   }
 
   function append(run, chunk) {
@@ -59,8 +75,10 @@ function liveChat(workspace, onChange) {
       return;
     }
     run.version++;
-    if (typeof delta.content === 'string') run.text += delta.content;
+    const text = typeof delta.content === 'string' ? delta.content : '';
     const thinking = delta.reasoning_content || delta.reasoning;
+    countOutput(run, text, typeof thinking === 'string' ? thinking : '');
+    run.text += text;
     if (!run.noReasoning && typeof thinking === 'string' && thinking) {
       run.think += thinking;
       run.field = delta.reasoning_content ? 'reasoning_content' : 'reasoning';
@@ -69,11 +87,17 @@ function liveChat(workspace, onChange) {
     for (const [position, call] of calls.entries()) {
       if (!call || typeof call !== 'object') continue;
       const index = call.index ?? position;
-      const previous = run.calls.get(index) || { id: '', name: '', args: '' };
+      const existing = run.calls.get(index);
+      const previous = existing || { id: '', name: '', args: '' };
       if (run.toolQueue?.has(previous)) continue;
+      const name = call.function?.name || '';
+      const args = call.function?.arguments || '';
+      // Charge new entries even when a provider sends an empty tool delta.
+      if (!existing && run.managed) run.outputBytes += 32;
+      countOutput(run, call.id && call.id !== previous.id ? call.id : '', name, args);
       if (call.id) previous.id = call.id;
-      previous.name += call.function?.name || '';
-      previous.args += call.function?.arguments || '';
+      previous.name += name;
+      previous.args += args;
       run.calls.set(index, previous);
     }
     if (calls.length) run.toolQueue?.stream(run.calls);
@@ -98,7 +122,7 @@ function liveChat(workspace, onChange) {
       elapsedMs: now - run.turnStarted,
       roundElapsedMs: run.roundStarted == null ? undefined : (run.roundEnded ?? now) - run.roundStarted,
       roundStreaming: run.roundStarted != null && run.roundEnded == null,
-      context: run.context, usage: run.usage, compacting: run.compacting,
+      context: run.context, usage: run.usage, compacting: run.compacting, compactionTarget: run.compactionTarget,
       cur: { text: run.submit ? '' : run.text, think: run.think, field: run.field, defaultReasoningEffort: run.defaultReasoningEffort, calls },
     };
   }
@@ -167,4 +191,4 @@ function liveChat(workspace, onChange) {
   return { active, start, data, finishJson, snapshot, forget, settle, save, reset, touch };
 }
 
-module.exports = { liveChat };
+module.exports = { checkProviderResponseSize, liveChat };

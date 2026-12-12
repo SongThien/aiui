@@ -1,5 +1,5 @@
 import { regenerateContextSummary, compactionInFlight } from './context-compact.js';
-import { changeContextSummary, contextLabels, contextRoundKind, inspectContext, installContextSummary, previousSummary, summaryTarget } from './context-inspection.mjs';
+import { changeContextSummary, contextLabels, contextRoundKind, contextSummaryNumbers, inspectContext, installContextSummary, previousSummary, summaryTarget } from './context-inspection.mjs';
 import { chat, chatHistoryOffset, flushServerChats, isRemoteRunning, requestPrefs, running, saveChats, updateSavedContextSummary } from './state.js';
 import { api, serverMode } from './server-api.js';
 
@@ -25,7 +25,7 @@ function icon(name) {
 
 const busy = (c) => running(c.id) || isRemoteRunning(c.id) || compactionInFlight(c);
 const messageRef = (ref) => 'Turn ' + ref.turn + ' · ' + ref.title;
-const roundRef = (round) => 'Round ' + round.number + ' · ' + round.tools.join(', ');
+const roundRef = (round) => 'Round ' + round.number + ' · ' + round.detail;
 
 function sources(ids, history) {
   if (!ids?.length) return false;
@@ -49,6 +49,11 @@ export function openContextPanel(c, selected, { findSource, onChange }) {
   const mode = () => requestPrefs(c).compactMode;
   let history = c;
   let report = inspectContext(history, mode());
+  let summaryNumbers = contextSummaryNumbers(history, mode());
+  const labelFor = (entry, kind = entry.kind) => {
+    const number = summaryNumbers.get(entry.key);
+    return kind === 'summary' && number ? 'Summary #' + number : contextLabels[kind];
+  };
   let draft;
   let task;
   let message = '';
@@ -90,6 +95,7 @@ export function openContextPanel(c, selected, { findSource, onChange }) {
   const refresh = (value) => {
     history = value;
     report = inspectContext(value, mode());
+    summaryNumbers = contextSummaryNumbers(value, mode());
   };
   const focusEntry = () => {
     const selectedMessage = report.messages.get(selection?.id);
@@ -184,7 +190,7 @@ export function openContextPanel(c, selected, { findSource, onChange }) {
       list.replaceChildren();
       select.replaceChildren();
       for (const item of shownOptions.values()) {
-        const label = contextLabels[item.kind];
+        const label = labelFor(item);
         const itemButton = button('', () => selectEntry(item.key), 'context-panel-entry');
         itemButton.append(node('span', item.title), node('small', label));
         entryButtons.set(item.key, itemButton);
@@ -211,12 +217,14 @@ export function openContextPanel(c, selected, { findSource, onChange }) {
       return;
     }
 
-    const kind = selectedRound && entry.assistantId ? contextRoundKind(entry, selectedRound.index) : entry.kind;
     const title = node('div', '', 'context-panel-title');
-    title.append(node('h3', selectedRound ? roundRef(selectedRound) : entry.title));
-    const badge = node('span', contextLabels[kind], 'context-panel-kind');
-    badge.dataset.kind = kind;
-    title.append(badge);
+    const numbered = summaryNumbers.has(entry.key);
+    title.append(node('h3', numbered ? labelFor(entry) : entry.title));
+    if (!numbered) {
+      const badge = node('span', labelFor(entry), 'context-panel-kind');
+      badge.dataset.kind = entry.kind;
+      title.append(badge);
+    }
     detail.append(title);
     if (raw) detail.append(node('p', 'This round is kept in context. The summary below covers earlier rounds.'));
     if (entry.text) {
@@ -236,13 +244,13 @@ export function openContextPanel(c, selected, { findSource, onChange }) {
     if (rounds.length && entry.assistantId) {
       const links = node('div', '', 'context-panel-links');
       for (const round of rounds) {
-        const status = contextLabels[contextRoundKind(entry, round.index)];
+        const status = labelFor(entry, contextRoundKind(entry, round.index));
         const link = button(roundRef(round) + ' · ' + status, () => jump(entry.assistantId, round.index), 'context-panel-source');
         link.disabled = !!task;
         link.classList.toggle('on', round.index === selection?.round);
         links.append(link);
       }
-      refs.append(node('summary', 'Tool rounds (' + rounds.length + ')'), links);
+      refs.append(node('summary', 'Rounds (' + rounds.length + ')'), links);
     } else {
       const turns = new Map();
       for (const ref of entry.refs) if (!turns.has(ref.turnId) || ref.id === selection?.id) turns.set(ref.turnId, ref);

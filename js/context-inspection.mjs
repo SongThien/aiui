@@ -10,15 +10,63 @@ export const contextLabels = {
   raw: 'Kept in context',
 };
 
-export function toolRounds(message) {
+export const hasRoundContent = (round) => !!(round?.calls?.length || round?.think?.trim() || round?.text?.trim());
+
+function contextRounds(message) {
   let number = 0;
-  return (message.rounds || []).flatMap((round, index) => round.calls?.length
-    ? [{ index, number: ++number, tools: round.calls.map((call) => call.name || 'tool') }]
-    : []);
+  return (message.rounds || []).flatMap((round, index) => {
+    if (!hasRoundContent(round)) return [];
+    const tools = (round.calls || []).map((call) => call.name || 'tool');
+    const detail = tools.length ? tools.join(', ') : round.text?.trim() ? 'Response' : 'Thinking';
+    return [{ index, number: ++number, detail }];
+  });
+}
+
+function turnLabel(chat, ids) {
+  const turns = new Set();
+  let turn = 0;
+  for (const message of chat.messages) {
+    if (!turn || startsChatTurn(message)) turn++;
+    if (ids.has(message.id)) turns.add(turn);
+  }
+  const ranges = [];
+  for (const number of turns) {
+    const last = ranges.at(-1);
+    if (last && number === last[1] + 1) last[1] = number;
+    else ranges.push([number, number]);
+  }
+  if (!ranges.length) return '';
+  const numbers = ranges.map(([first, last]) => first === last ? String(first) : first + '–' + last);
+  return (turns.size === 1 ? 'Turn ' : 'Turns ') + numbers.join(', ');
+}
+
+export const compactingTurns = (chat, ids) => turnLabel(chat, new Set(ids)) || 'earlier turns';
+
+export function compactingRounds(chat, assistant, from, upto, { numberedTurn = true } = {}) {
+  const rounds = contextRounds(assistant).filter(({ index }) => index >= from && index < upto);
+  const turn = numberedTurn ? turnLabel(chat, new Set([assistant.id])) : '';
+  if (!rounds.length) return turn || 'earlier rounds';
+  const first = rounds[0].number;
+  const label = rounds.length === 1 ? 'Round ' + first : 'Rounds ' + first + '–' + rounds.at(-1).number;
+  return turn ? turn + ' · ' + label : label;
 }
 
 export const contextRoundKind = (fold, index) =>
   !fold || index >= fold.rawFrom ? 'raw' : index < fold.upto ? fold.kind : 'answer';
+
+export function contextSummaryNumbers(chat, mode, end = checkpointIndex(chat), stripped = strippedMessageIds(chat)) {
+  const numbers = new Map();
+  const add = (key) => numbers.set(key, numbers.size + 1);
+  if (chat.summary && chat.summaryTo) add('checkpoint');
+  if (chat.strippedSummary?.text) add('stripped');
+  // Number the newest tool summaries first so loading older turns keeps their numbers.
+  for (let i = chat.messages.length - 1; i > end; i--) {
+    const message = chat.messages[i];
+    if (message.role === 'assistant' && !stripped.has(message.id) && !message.contextStripped
+      && assistantContext(message, mode)?.kind === 'summary') add('rounds:' + message.id);
+  }
+  return numbers;
+}
 
 export function inspectContext(chat, mode) {
   const entries = new Map();
@@ -58,18 +106,18 @@ export function inspectContext(chat, mode) {
     }
     if (entry) {
       entry.refs.push(ref);
-      messages.set(message.id, { entry, ref, rounds: toolRounds(message) });
+      messages.set(message.id, { entry, ref, rounds: contextRounds(message) });
       continue;
     }
     if (message.role !== 'assistant') continue;
 
     const fold = assistantContext(message, mode);
-    const rounds = toolRounds(message);
+    const rounds = contextRounds(message);
     const coveredRounds = rounds.filter(({ index }) => contextRoundKind(fold, index) !== 'raw');
     const rawRounds = rounds.filter(({ index }) => !fold || index >= fold.rawFrom);
     let cached;
     if (fold) {
-      entry = add('rounds:' + message.id, { ...fold, title: (rounds.length ? 'Tool rounds · Turn ' : 'Summary · Turn ') + turn,
+      entry = add('rounds:' + message.id, { ...fold, title: (rounds.length ? 'Rounds · Turn ' : 'Summary · Turn ') + turn,
         assistantId: message.id, coveredRounds, rawRounds, refs: [ref] });
     }
     if (message.turnSummary?.trim() && fold?.field !== 'turnSummary') {

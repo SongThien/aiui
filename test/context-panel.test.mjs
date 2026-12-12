@@ -88,10 +88,14 @@ try {
     assistant('tool-answer', 'Final answer', {
       rounds: [
         round('compact-call', 'Original compacted tool result'),
+        round('compact-next', 'Another compacted tool result'),
         round('raw-call', 'Original kept tool result'),
+        { think: 'Earlier standalone reasoning', calls: [] },
+        { think: 'Later standalone reasoning', calls: [] },
         { text: 'Final answer', calls: [] },
       ],
-      earlySummary: 'Old round summary', roundsFrom: 1, prefetched: { 2: 'Unused background summary' },
+      earlySummary: 'Old round summary', roundsFrom: 2,
+      prefetched: { 3: 'Unused background summary', 5: 'Summary with cut reasoning' },
     }),
   ];
   const prefs = { systemPrompt: '', compactMode: 'background', contextWindow: 8192, autoCompact: false };
@@ -127,7 +131,7 @@ try {
   assert.equal(await list.getByRole('button', { name: /Omitted turns/ }).getAttribute('aria-current'), 'true');
   assert.match(await dialog.innerText(), /Omitted from context/);
   assert.equal(await dialog.getByRole('button', { name: 'Regenerate summary' }).count(), 0);
-  await choose(/Background summary/);
+  await list.getByRole('button', { name: /Background summary/ }).first().click();
   assert.deepEqual(await current(), ['Unused background summary']);
   assert.match(await dialog.innerText(), /Not in context yet/);
   await choose(/Checkpoint summary/);
@@ -164,11 +168,19 @@ try {
 
   const run = page.locator('[data-mid="tool-answer"] .run');
   await run.locator(':scope > summary').click();
-  const raw = run.getByRole('button', { name: 'Round 2 · Kept in context' });
-  await raw.click();
-  await dialog.getByText(/This round is kept in context/).waitFor();
+  assert.equal(await run.getByRole('button', { name: /Kept in context/ }).count(), 0);
+  const summaryHeading = dialog.getByRole('heading', { name: 'Summary #3', exact: true });
+  const source = dialog.locator('.context-panel-source.on');
+  await run.getByRole('button', { name: 'Round 1 · Summary #3' }).click();
+  await summaryHeading.waitFor();
+  assert.match(await list.locator('[aria-current="true"]').textContent(), /Summary #3/);
+  assert.match(await source.textContent(), /^Round 1 · /);
+  await dialog.getByRole('button', { name: 'Round 4 · Thinking · Kept in context' }).waitFor();
+  await dialog.getByRole('button', { name: 'Round 5 · Thinking · Kept in context' }).waitFor();
   await close();
-  await run.getByRole('button', { name: 'Round 1 · Summarized' }).click();
+  await run.getByRole('button', { name: 'Round 2 · Summary #3' }).click();
+  await summaryHeading.waitFor();
+  assert.match(await source.textContent(), /^Round 2 · /);
   await regen();
   await dialog.getByText('New summary 3', { exact: true }).waitFor();
   assert.deepEqual(await current(), ['Old round summary', 'New summary 3']);
@@ -197,6 +209,7 @@ try {
   assert.equal(await list.isVisible(), false);
   await select('rounds:old-tool-answer');
   assert.equal(await page.locator('[data-mid="old-tool-answer"]').count(), 0);
+  await dialog.getByRole('heading', { name: 'Summary #4', exact: true }).waitFor();
   await regen();
   await dialog.getByText('New summary 4', { exact: true }).waitFor();
   assert.deepEqual(await current(), ['Old summary outside the loaded window', 'New summary 4']);
@@ -214,6 +227,61 @@ try {
   await page.locator('[data-mid="u1"] .context-status').waitFor();
   assert.equal(await dialog.count(), 0);
   console.log('Context panel previews the replay, regenerates from historical input, detects stale drafts, persists undo, and opens older turns.');
+
+  await run.locator(':scope > summary').click();
+  const deleteRound = run.getByRole('button', { name: 'Delete from Round 2', exact: true });
+  page.once('dialog', (prompt) => prompt.dismiss());
+  await deleteRound.click();
+  assert.equal(await deleteRound.count(), 1);
+  const patchWithLastMessage = (matches) => page.waitForResponse((response) =>
+    new URL(response.url()).pathname === '/api/chats/context_test' &&
+    response.request().method() === 'PATCH' && response.ok() &&
+    matches(response.request().postDataJSON()?.delta?.messages?.at(-1)));
+  const thinkingRound = run.getByRole('button', { name: 'Delete from Round 5', exact: true });
+  const savedThinking = patchWithLastMessage((message) => message?.id === 'tool-answer' && message.rounds.length === 4);
+  page.once('dialog', (prompt) => prompt.accept());
+  await thinkingRound.click();
+  await savedThinking;
+  await thinkingRound.waitFor({ state: 'detached' });
+  const afterThinkingCut = (await load()).value;
+  const retained = afterThinkingCut.messages.at(-1);
+  assert.deepEqual(retained.rounds, original.at(-1).rounds.slice(0, 4));
+  assert.equal(retained.earlySummary, 'Old round summary');
+  assert.equal(retained.roundsFrom, 2);
+  assert.deepEqual(retained.prefetched, { 3: 'Unused background summary' });
+  const retainedReplay = JSON.stringify(replayChat(afterThinkingCut, prefs, {}));
+  assert.match(retainedReplay, /Old round summary/);
+  assert.doesNotMatch(retainedReplay, /Original compacted tool result|Later standalone reasoning/);
+  await run.getByRole('button', { name: 'Round 1 · Summary #3', exact: true }).waitFor();
+  await run.getByRole('button', { name: 'Delete from Round 4', exact: true }).waitFor();
+  console.log('Reasoning-only rounds are numbered independently and can be deleted from the chat.');
+
+  const savedPartial = patchWithLastMessage((message) => message?.id === 'tool-answer' && message.rounds.length === 1);
+  page.once('dialog', (prompt) => prompt.accept());
+  await deleteRound.click();
+  await deleteRound.waitFor({ state: 'detached' });
+  await savedPartial;
+  const partial = (await load()).value.messages.at(-1);
+  assert.deepEqual(partial.rounds, original.at(-1).rounds.slice(0, 1));
+  assert.deepEqual(partial.toolCalls, partial.rounds[0].calls);
+  assert.equal(partial.content, '');
+  assert.equal(partial.earlySummary, undefined);
+  await page.reload();
+  await page.locator('[data-mid="tool-answer"] .cont').waitFor({ state: 'attached' });
+  assert.equal(await page.getByText('Final answer', { exact: true }).count(), 0);
+
+  await page.getByRole('button', { name: /Load up to .* earlier turns/ }).click();
+  const earlierRun = page.locator('[data-mid="old-tool-answer"] .run');
+  await earlierRun.locator(':scope > summary').click();
+  const savedCut = patchWithLastMessage((message) => message?.id === 'old-tool-answer' && message.rounds.length === 0);
+  page.once('dialog', (prompt) => prompt.accept());
+  await earlierRun.getByRole('button', { name: 'Delete from Round 1', exact: true }).click();
+  await page.locator('[data-mid="tool-answer"]').waitFor({ state: 'detached' });
+  await savedCut;
+  const cut = (await load()).value.messages;
+  assert.equal(cut.at(-2).id, 'old-tools');
+  assert.deepEqual(cut.at(-1).rounds, []);
+  console.log('Deleting from a tool round keeps earlier work and saves the truncated chat.');
 } finally {
   await browser?.close();
   if (launch.exitCode === null && launch.signalCode === null) {

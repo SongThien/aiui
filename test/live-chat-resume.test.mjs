@@ -309,7 +309,10 @@ try {
   });
   await reopened.goto(chatUrl);
   await reopened.getByText('First phrase.').waitFor();
-  await reopened.getByText('running on server', { exact: true }).waitFor();
+  const dots = reopened.locator('#thread .msg-body > .typing');
+  await dots.waitFor();
+  assert.equal(await dots.locator('i').count(), 3);
+  assert.equal(await reopened.getByText('running on server', { exact: true }).count(), 0);
   const historyOnly = await session.newPage();
   await blockLiveSocket(historyOnly);
   await historyOnly.goto(chatUrl);
@@ -375,6 +378,7 @@ try {
   releaseFinal();
   await reopened.getByText('First phrase. Second phrase. Final phrase.').waitFor();
   await reopened.waitForFunction(() => !document.querySelector('#btnSend').disabled);
+  await dots.waitFor({ state: 'detached' });
   const completedContext = await reopened.locator('#tokenHint').getAttribute('title');
   assert.match(completedContext, /^\d+ tokens estimated for the next request before trimming/);
   assert.match(completedContext, /Last prompt sent: 321 tokens/);
@@ -391,8 +395,13 @@ try {
   await compactPage.locator('#input').fill('Exercise hosted auto-compact.');
   await compactPage.locator('#btnSend').click();
   await compactPage.locator('#tokenHint').getByText('Compacting context…', { exact: false }).waitFor();
+  await compactPage.locator('#thread .msg-body > .typing').waitFor();
+  const compactProgress = compactPage.locator('#thread .compaction-progress');
+  await compactProgress.getByText('Compacting Turn 1 · Round 1…', { exact: true }).waitFor();
   releaseCompactSummary();
   await compactPage.getByText('Hosted compaction complete.').waitFor();
+  await compactProgress.waitFor({ state: 'detached' });
+  await compactPage.locator('.run').getByText('Round 1 · Summary #1', { exact: true }).waitFor({ state: 'attached' });
   assert.equal(replayedCompactSummary, true, 'the next provider request replaces the old tool result with the handoff and retains the newest result');
   const appExited = once(app, 'exit');
   app.kill();

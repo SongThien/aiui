@@ -2,8 +2,38 @@ import assert from 'node:assert/strict';
 import { HostedContextManager } from '../js/server-context.mjs';
 import { estimatePrompt } from '../js/prompt-estimate.mjs';
 import { replayChat, strippedSummaryPrompt } from '../js/prompt-data.mjs';
-import { planEarlierTurnSummary, useSavedToolSummary } from '../js/compaction-policy.mjs';
+import { planEarlierTurnSummary, retainCompactionAfterRoundCut, useSavedToolSummary } from '../js/compaction-policy.mjs';
 import { storedPrompt } from '../server-prompt.js';
+
+{
+  const continued = {
+    rounds: [{ text: 'Already submitted' }],
+    turnSummary: 'Summary from before Continue',
+    contextFold: { upto: 0, complete: true },
+    contextResumeFrom: 1,
+  };
+  retainCompactionAfterRoundCut(continued);
+  assert.equal(continued.turnSummary, 'Summary from before Continue');
+  assert.equal(continued.contextFold.complete, true);
+  assert.equal(continued.contextResumeFrom, 1);
+
+  const incomplete = {
+    rounds: [{ calls: [{ name: 'demo' }] }],
+    turnSummary: 'Summary of the complete reply',
+    contextFold: { upto: 1, complete: true },
+    roundsFrom: 1,
+    earlySummary: 'Summary of the first round only',
+    contextSummaryUndo: {
+      earlySummary: { scope: [1], text: 'Earlier wording', applied: 'Summary of the first round only' },
+      turnSummary: { scope: [1], text: 'Earlier reply', applied: 'Summary of the complete reply' },
+    },
+  };
+  retainCompactionAfterRoundCut(incomplete);
+  assert.equal(incomplete.contextFold, undefined);
+  assert.equal(incomplete.turnSummary, undefined);
+  assert.equal(incomplete.earlySummary, 'Summary of the first round only');
+  assert.deepEqual(Object.keys(incomplete.contextSummaryUndo), ['earlySummary']);
+}
 
 const images = Array.from({ length: 29 }, (_, i) => ({
   type: 'image_url', image_url: { url: 'aiui-media://image-' + i },
@@ -15,16 +45,18 @@ const original = [
   ...Array.from({ length: 10 }, () => ({ role: 'tool', content: 't'.repeat(1_000) })),
 ];
 const round = (tokens) => ({ text: '', think: '', calls: [{ name: 'demo', args: '{}', result: 'ok' }], usage: { prompt_tokens: tokens }, ms: 1 });
-const setup = (autoCompact = true, { saved, previous = [], count, messages = original, replay = false, model } = {}) => {
+const setup = (autoCompact = true, { saved, previous = [], count, messages = original, replay = false, model, window = 262144 } = {}) => {
   const assistant = saved ? structuredClone(saved) : { id: 'fixture', role: 'assistant', rounds: [], content: '', thinking: '', toolCalls: [] };
   let head = 0, misses = 0, summaries = 0;
   let meta;
   const summaryKinds = [];
+  const compactionTargets = [];
   const record = () => ({ head, value: { ...meta, providerId: 'fixture-provider', messages: [...previous, assistant] } });
+  const run = { assistant, controller: new AbortController() };
   const context = new HostedContextManager({
-    run: { assistant, controller: new AbortController() },
+    run,
     continued: !!saved,
-    source: { delta: { kind: 'chat', caps: { ctx: 262144 } } },
+    source: { delta: { kind: 'chat', caps: { ctx: window } } },
     toolNames: [],
     record,
     checkpoint: (_, history) => {
@@ -50,9 +82,13 @@ const setup = (autoCompact = true, { saved, previous = [], count, messages = ori
     }),
     getTools: () => [],
     providerMessages: (value) => value,
-    publish: () => {},
+    publish: () => compactionTargets.push(run.compactionTarget),
     readPromptJson: ({ target, kind }, payload) => {
-      if (target.endsWith('/input_tokens')) { misses++; return count ? { input_tokens: count(payload) } : null; }
+      if (target.endsWith('/input_tokens')) {
+        misses++;
+        const counted = count?.(payload);
+        return typeof counted === 'number' ? { input_tokens: counted } : counted;
+      }
       summaryKinds.push(kind);
       if (kind === 'stripped-summary') {
         const transcript = payload.at(-1).content;
@@ -63,9 +99,20 @@ const setup = (autoCompact = true, { saved, previous = [], count, messages = ori
       summaries++; return { choices: [{ message: { content: 'Keep the handoff.' } }] };
     },
   });
-  return { context, assistant, record, summaryKinds, counts: () => ({ misses, summaries }) };
+  return { context, assistant, record, summaryKinds, compactionTargets, counts: () => ({ misses, summaries }) };
 };
 const request = (context, retryingOverflow = false) => context.prepareRequest({ retryingOverflow });
+
+const continuedWithoutWindow = setup(true, {
+  saved: { id: 'continued', role: 'assistant', rounds: [round(100)] },
+  window: 0,
+  count: (payload) => {
+    assert.deepEqual(payload, original);
+    return { input_tokens: 512677, exact: false };
+  },
+});
+assert.deepEqual((await request(continuedWithoutWindow.context)).stats, { used: 512677, exact: false });
+assert.equal(continuedWithoutWindow.counts().misses, 1);
 
 const plain = setup(false);
 assert.deepEqual((await request(plain.context)).messages, original);
@@ -172,6 +219,7 @@ const largeActive = { ...active, rounds: [{ ...round(0), think: 'a'.repeat(900_0
 const allPhases = setup(true, { previous: largeEarlierTurn, saved: largeActive, replay: true, count: estimatePrompt });
 const afterRounds = await request(allPhases.context);
 assert.deepEqual(allPhases.summaryKinds, ['stripped-summary', 'summary']);
+assert.deepEqual(allPhases.compactionTargets, ['Turn 1', undefined, 'Turn 2 · Round 1', undefined]);
 assert.equal(allPhases.assistant.roundsFrom, 1);
 assert.equal(afterRounds.messages.filter(({ role }) => role === 'tool').length, 1);
 

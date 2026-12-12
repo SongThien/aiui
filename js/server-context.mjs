@@ -4,6 +4,7 @@ import { ANSWER_CAPS, TOOL_CAPS, applyHistoryTrim, checkpointIndex, roundsTransc
 import { CPT, estimatePrompt, estimateFromCalibration, promptCalibration } from './prompt-estimate.mjs';
 import { applyToolCompaction, contextBudget, planEarlierTurnSummary, planToolCompaction, useSavedToolSummary } from './compaction-policy.mjs';
 import { startsChatTurn } from './chat-window.mjs';
+import { compactingRounds, compactingTurns } from './context-inspection.mjs';
 
 const trimSteps = TOOL_CAPS.length + ANSWER_CAPS.length;
 
@@ -30,9 +31,10 @@ export class HostedContextManager {
       const target = new URL(prompt.target);
       target.pathname += '/input_tokens';
       const countPrompt = await this.getPrompt({ ...this.source, head }, target.href);
-      const j = await this.readPromptJson(countPrompt, this.providerMessages(prompt.messages), this.signal, 3500, tools);
+      const countRequest = { ...countPrompt, generation: prompt.generation };
+      const j = await this.readPromptJson(countRequest, this.providerMessages(prompt.messages), this.signal, 12000, tools);
       const count = Number(j?.input_tokens ?? j?.count);
-      if (Number.isFinite(count) && count > 0) return { used: count, exact: true };
+      if (Number.isFinite(count) && count > 0) return { used: count, exact: j.exact !== false };
       this.#supportsCount = false;
     }
     if (!partial) return this.#estimate(prompt, tools);
@@ -54,6 +56,7 @@ export class HostedContextManager {
   async #summarize({ from, upto }, head, limit) {
     const { run, source } = this;
     run.compacting = true;
+    run.compactionTarget = compactingRounds(this.record().value, run.assistant, from, upto);
     this.publish();
     try {
       const summarySource = { ...source, head, delta: {
@@ -76,6 +79,7 @@ export class HostedContextManager {
       return answer?.choices?.[0]?.message?.content?.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     } finally {
       run.compacting = false;
+      delete run.compactionTarget;
       this.publish();
     }
   }
@@ -111,6 +115,7 @@ export class HostedContextManager {
     }, { used });
     if (!plan) return false;
     run.compacting = true;
+    run.compactionTarget = compactingTurns(value, plan.ids);
     this.publish();
     try {
       const prompt = await this.getPrompt({ ...source, head, delta: { ...source.delta, kind: 'stripped-summary', ...plan, passes: [] } });
@@ -124,6 +129,7 @@ export class HostedContextManager {
       return true;
     } finally {
       run.compacting = false;
+      delete run.compactionTarget;
       this.publish();
     }
   }
@@ -131,8 +137,8 @@ export class HostedContextManager {
   async #fitContext(prompt, tools, prefs, promptSource, retryingOverflow) {
     const { window, limit, threshold, target } = contextBudget(prefs, this.source.delta.caps?.ctx);
     let { head } = promptSource;
-    if (!window) return { prompt };
     let context = await this.#measure(prompt, tools, head);
+    if (!window) return { prompt, context };
     let compacted = false;
     const { assistant } = this.run;
     const rebuild = async () => {

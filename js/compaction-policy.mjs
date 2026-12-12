@@ -126,3 +126,32 @@ export function applyToolCompaction(message, plan, summary) {
   }
   delete message.contextResumeFrom;
 }
+
+export function retainCompactionAfterRoundCut(message) {
+  const inside = (end) => Number.isInteger(end) && end >= 0 && end <= message.rounds.length;
+  const fold = message.contextFold;
+  // A complete fold covers the reply that existed before Continue, including
+  // its final answer. Without a resume boundary, a cut touches that reply.
+  const completeRetained = message.contextResumeFrom > 0 && inside(message.contextResumeFrom);
+  if (fold && (!inside(fold.upto) || (fold.complete && !completeRetained))) delete message.contextFold;
+  if (!completeRetained) {
+    delete message.contextResumeFrom;
+    delete message.contextAnswerOnly;
+    delete message.turnSummary;
+  }
+  if (!(message.roundsFrom > 0 && inside(message.roundsFrom))) {
+    if (message.roundsFrom != null || !message.contextFold?.complete) delete message.earlySummary;
+    delete message.roundsFrom;
+  }
+  if (message.prefetched) {
+    const saved = Object.entries(message.prefetched).filter(([end]) => Number(end) > 0 && inside(Number(end)));
+    if (saved.length) message.prefetched = Object.fromEntries(saved);
+    else delete message.prefetched;
+  }
+  if (message.contextSummaryUndo) {
+    const undo = Object.entries(message.contextSummaryUndo)
+      .filter(([field, entry]) => message[field] === entry?.applied && inside(entry?.scope?.[0]));
+    if (undo.length) message.contextSummaryUndo = Object.fromEntries(undo);
+    else delete message.contextSummaryUndo;
+  }
+}

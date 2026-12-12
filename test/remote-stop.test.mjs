@@ -18,6 +18,18 @@ const provider = createServer(async (req, res) => {
     return;
   }
   res.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (request.messages.at(-1)?.content === 'Stream a long reply') {
+    const frame = 'data: ' + JSON.stringify({
+      id: 'chatcmpl-' + 'a'.repeat(40), object: 'chat.completion.chunk', created: 1797091200,
+      model: 'large-context-provider/' + 'b'.repeat(90), system_fingerprint: 'fp_' + 'c'.repeat(20),
+      choices: [{ index: 0, delta: { reasoning_content: 'abcd' }, finish_reason: null }],
+    }) + '\n\n';
+    const frames = 44_000;
+    assert(Buffer.byteLength(frame) * frames > 12 * 1024 * 1024);
+    return res.end(frame.repeat(frames) + 'data: ' + JSON.stringify({
+      choices: [{ delta: { content: 'Finished the long reply.' }, finish_reason: 'stop' }],
+    }) + '\n\ndata: [DONE]\n\n');
+  }
   res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'Partial answer' } }] }) + '\n\n');
 });
 let app, browser;
@@ -47,9 +59,11 @@ try {
   await owner.close();
   const follower = await context.newPage();
   await follower.goto(url);
-  await follower.getByText('running on server', { exact: true }).waitFor();
+  const dots = follower.locator('#thread .msg-body > .typing');
+  await dots.waitFor();
   await follower.locator('#btnStop').click();
   await follower.waitForFunction(() => !document.querySelector('#btnSend').disabled && !document.querySelector('#btnSend').classList.contains('hidden'));
+  await dots.waitFor({ state: 'detached' });
   await follower.getByText('Partial answer').waitFor();
   const saved = await follower.evaluate(async () => {
     const state = await import('/js/state.js');
@@ -58,6 +72,21 @@ try {
   assert.equal(saved.aborted, true);
   assert.match(saved.content, /Partial answer/);
   console.log('Remote stop ends the server run and retains the partial answer.');
+
+  await follower.locator('#newChat').click();
+  await follower.locator('#input').fill('Stream a long reply');
+  await follower.locator('#btnSend').click();
+  await follower.getByText('Finished the long reply.', { exact: true }).waitFor();
+  await follower.locator('#btnSend').waitFor();
+  const longReply = await follower.evaluate(async () => {
+    const { chat } = await import('/js/state.js');
+    const reply = chat().messages.at(-1);
+    return { content: reply.content, reasoningLength: reply.rounds[0].think.length, runError: reply.runError };
+  });
+  assert.equal(longReply.content, 'Finished the long reply.');
+  assert.equal(longReply.reasoningLength, 44_000 * 4);
+  assert.equal(longReply.runError, undefined);
+  console.log('Hosted streaming retains decoded output when SSE framing exceeds 12 MiB.');
 } finally {
   await browser?.close();
   app?.kill(); provider.closeAllConnections(); provider.close();

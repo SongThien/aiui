@@ -64,7 +64,7 @@ try {
   await other.locator('#loginForm input[name=username]').fill('admin');
   await other.locator('#loginForm input[name=password]').fill('stop-tool-test');
   await other.locator('#loginForm button').click();
-  await other.getByText('running on server', { exact: true }).waitFor();
+  await other.locator('#thread .msg-body > .typing').waitFor();
   await other.locator('#btnStop').click();
   await page.waitForFunction(() => !document.querySelector('#btnSend').classList.contains('hidden'), null, { timeout: 5000 });
   const remotelyStopped = await page.evaluate(async () => (await import('/js/state.js')).chat().messages.at(-1));
