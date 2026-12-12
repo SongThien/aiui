@@ -43,7 +43,7 @@ let browser;
 try {
   await until(() => fetch(base + '/api/providers').then((r) => r.ok).catch(() => false), 'app startup');
   browser = await chromium.launch();
-  const page = await browser.newPage({ viewport: { width: 320, height: 640 } });
+  const page = await browser.newPage({ viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.addInitScript(() => localStorage.setItem('aiui.hello', '1'));
@@ -68,8 +68,9 @@ try {
   const submit = async (text, action = 'enter') => {
     await page.fill('#input', text);
     if (action === 'queue' || action === 'steer') {
-      await page.click('#btnBusySend');
-      await page.getByRole('menuitem', { name: action === 'queue' ? /^Queue / : /^Steering / }).click();
+      assert.equal(await page.locator('#btnStop').isVisible(), false);
+      await page.locator('#btnBusySend').tap();
+      await page.getByRole('menuitem', { name: action === 'queue' ? /^Queue / : /^Steering / }).tap();
     } else if (action === 'send') await page.click('#btnSend');
     else await page.press('#input', 'Enter');
   };
@@ -125,6 +126,7 @@ try {
   await page.locator('#attachments').getByText('note.txt').waitFor();
   await submit('Steer now', 'steer');
   assert.deepEqual(await page.locator('#followUps .follow-up-mode').allTextContents(), ['Steering', 'Queued']);
+  await page.locator('#followUps li').first().getByText('note.txt', { exact: true }).waitFor();
   await finishTool(0);
   await page.locator('.msg.assistant').last().locator('.tool-item pre').getByText('Result 0', { exact: true }).waitFor({ state: 'attached' });
   assert.equal(completions.length, 5);
@@ -139,19 +141,61 @@ try {
   const steer = steering(steered);
   assert.equal(steer.request, 'Steer now');
   assert.deepEqual(steer.attachments, [{ name: 'note.txt', type: 'text/plain', text: 'Attachment content' }]);
-  assert.equal(await page.locator('.msg.tool .who').last().textContent(), 'Steering');
+  const steeredTurn = page.locator('.turn').filter({
+    has: page.locator('.msg.user .content').getByText('Second original', { exact: true }),
+  });
+  const joinedReply = steeredTurn.locator(':scope > .msg.assistant');
+  const interruptedRun = joinedReply.locator(':scope > .msg-body > details.run');
+  await interruptedRun.locator(':scope > summary .steering-label').waitFor();
+  assert.equal(await steeredTurn.locator('.msg.assistant').count(), 1);
+  await interruptedRun.locator(':scope > summary .steering-label').getByText('Steering', { exact: true }).waitFor();
+  await interruptedRun.locator(':scope > summary').click();
+  const steeringCard = interruptedRun.locator('.run-inner > .tool-item.steering-item');
+  await steeringCard.locator('summary').getByText('Steer now', { exact: true }).waitFor();
+  assert.equal(await steeringCard.locator('summary').evaluate((node) => getComputedStyle(node).borderInlineStartWidth), '2px');
+  await steeringCard.locator('summary').click();
+  await steeringCard.getByText('note.txt', { exact: true }).waitFor();
+  assert.equal(await page.locator('.msg.tool .who').count(), 0);
   assert.equal(await page.locator('.msg.user .content').last().textContent(), 'Second original');
+  await page.locator('#filePick').setInputFiles({ name: 'follow-up.txt', mimeType: 'text/plain', buffer: Buffer.from('Attachment after the answer') });
+  await page.locator('#attachments').getByText('follow-up.txt').waitFor();
   await submit('Immediately after answer');
+  await page.locator('#followUps li').first().getByText('follow-up.txt', { exact: true }).waitFor();
   await reply(steered.route, { content: 'Steered answer', reasoning: 'Reasoning before the answer' });
   const afterAnswer = await completion(7);
-  assert.equal(steering(afterAnswer).request, 'Immediately after answer');
+  assert.equal(afterAnswer.body.messages.at(-1).role, 'user');
+  assert.match(JSON.stringify(latestUser(afterAnswer)), /Immediately after answer/);
+  assert.match(JSON.stringify(latestUser(afterAnswer)), /Attachment after the answer/);
   assert.equal(afterAnswer.body.messages.at(-2).content, 'Steered answer');
-  assert.equal(afterAnswer.body.messages.at(-2).reasoning, 'Reasoning before the answer');
+  await joinedReply.locator(':scope > .msg-body > .content').getByText('Steered answer', { exact: true }).waitFor();
+  assert.equal(await joinedReply.locator('.avatar:visible').count(), 1);
+  assert.equal(await joinedReply.locator('.who:visible').count(), 1);
+  await page.locator('.msg.user').last().getByText('follow-up.txt', { exact: true }).waitFor();
+  assert.equal(await page.locator('.steering-item').count(), 1);
   await reply(afterAnswer.route, { content: 'Follow-up answer' });
   const last = await completion(8);
   assert.equal(latestUser(last), 'Queue behind immediate');
   await reply(last.route, { content: 'Last answer' });
   await idle();
+  await joinedReply.locator(':scope > .msg-body > .content').getByText('Steered answer', { exact: true }).waitFor();
+  const storedTurn = await page.evaluate(async () => {
+    const { chat } = await import('/js/state.js');
+    const messages = chat().messages;
+    const start = messages.findIndex((m) => m.content === 'Second original');
+    const end = messages.findIndex((m, i) => i > start && m.role === 'user');
+    return messages.slice(start, end);
+  });
+  assert.deepEqual(storedTurn.map(({ role }) => role), ['user', 'assistant']);
+  assert.equal(storedTurn[1].rounds.at(-2).calls[0].steering.content, 'Steer now');
+  assert.equal(storedTurn[1].rounds.at(-1).text, 'Steered answer');
+  assert.equal(await page.locator('.turn').filter({
+    has: page.locator('.msg.user .content').getByText('Immediately after answer', { exact: false }),
+  }).locator(':scope > .msg.assistant .content').getByText('Follow-up answer', { exact: true }).count(), 1);
+  if ((await interruptedRun.getAttribute('open')) == null) await interruptedRun.locator(':scope > summary').click();
+  if ((await steeringCard.getAttribute('open')) == null) await steeringCard.locator('summary').click();
+  await steeringCard.getByRole('button', { name: 'Edit', exact: true }).click();
+  assert.equal(await steeringCard.locator('.msg-edit').inputValue(), 'Steer now');
+  await steeringCard.getByRole('button', { name: 'Cancel', exact: true }).click();
   assert.equal(await page.locator('#followUps li').count(), 0);
   assert.equal(await page.locator('#busySend').isVisible(), false);
 
@@ -180,7 +224,7 @@ try {
   await submit('Steer after empty response');
   await reply(empty.route, {});
   const afterEmpty = await completion(12);
-  assert.equal(steering(afterEmpty).request, 'Steer after empty response');
+  assert.equal(latestUser(afterEmpty), 'Steer after empty response');
   await reply(afterEmpty.route, { content: 'Recovered' });
   await idle();
 
@@ -200,6 +244,27 @@ try {
     index: 0, id: 'submit', type: 'function', function: { name: 'submit_answer', arguments: '{"answer":"Submitted"}' },
   }] });
   await idle();
+  assert.equal(await page.evaluate(async () => (await import('/js/state.js')).flushSettingsAndChats()), true);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.locator('.msg.assistant > .msg-body > .content').getByText('Submitted', { exact: true }).waitFor();
+  assert.equal(await page.locator('.turn > .msg.assistant').count(), 1);
+  const replyId = await page.locator('.turn > .msg.assistant').getAttribute('data-mid');
+  await page.locator('.msg.assistant .run > summary').click();
+  const savedSteering = page.locator('.steering-item');
+  await savedSteering.locator('summary').click();
+  await savedSteering.getByRole('button', { name: 'Edit', exact: true }).click();
+  await savedSteering.locator('.msg-edit').fill('Revised steering request');
+  await savedSteering.getByRole('button', { name: 'Save & re-run' }).click();
+  const revised = await completion(15);
+  assert.equal(steering(revised).request, 'Revised steering request');
+  assert.ok(!revised.body.messages.some(({ content }) => content === 'Submitted'));
+  const revisedAnswer = revised.body.tools?.some((tool) => tool.function.name === 'submit_answer')
+    ? { tool_calls: [{ index: 0, id: 'resubmit', type: 'function', function: { name: 'submit_answer', arguments: '{"answer":"Revised answer"}' } }] }
+    : { content: 'Revised answer' };
+  await reply(revised.route, revisedAnswer);
+  await idle();
+  assert.equal(await page.locator('.turn > .msg.assistant').getAttribute('data-mid'), replyId);
+  await page.locator('.msg.assistant > .msg-body > .content').getByText('Revised answer', { exact: true }).waitFor();
   assert.deepEqual(errors, []);
 
   const prefs = { systemPrompt: '' };

@@ -9,6 +9,9 @@ import { defaultImageLimit } from './prompt-data.mjs';
 import { apiBase, headers, TITLE_DEFAULT_PROMPT } from './chat.js';
 import { loadMcpList, mcpTools } from './mcp.js';
 import { mediaGet, mediaPut } from './media-store.js';
+import { api, guestMode } from './server-api.js';
+import { normalizeTtsProvider, normalizeTtsSelection, resolveTts, ttsEndpoint } from './tts-config.mjs';
+import { playSpeech } from './tts.js';
 import { $, esc, fmtTok, notify, toast, uid } from './util.js';
 import { renderChatList, renderHints, renderThread, renderTokenHint } from './render.js';
 
@@ -40,6 +43,7 @@ function formValues() {
 let settingsTab = 'general';
 
 function openSettingsTab(id) {
+  if (id === 'tts' && guestMode()) id = 'general';
   settingsTab = id;
   for (const b of $('settingsTabs').children) b.classList.toggle('active', b.dataset.tab === id);
   for (const p of document.querySelectorAll('#settings .tab-panel')) p.classList.toggle('hidden', p.dataset.panel !== id);
@@ -67,7 +71,8 @@ const SELECT_FIELDS = {
   pdfRenderSel: 'pdfRender', canvasEngineSel: 'canvasEngine', imageStoreSel: 'imageStore',
 };
 const TXT_FIELDS = ['titlePrompt', 'samplers', 'customJson', 'customCss'];
-const AGENT_FIELDS = ['agentName', 'systemPrompt', 'agenticTurns', 'unlimitedTurns'];
+const AGENT_FIELDS = ['agentName', 'systemPrompt', 'agenticTurns', 'unlimitedTurns',
+  'agentTtsEnabled', 'agentTtsRequired', 'agentTtsProvider', 'agentTtsVoice'];
 const changedFields = new Set();
 
 // The title prompt only applies in "model" title mode — hide it otherwise.
@@ -142,6 +147,7 @@ function commitChanges() {
       systemPrompt: $('systemPrompt').value,
       agenticTurns: toolRoundLimit($('agenticTurns').value),
       unlimitedTurns: $('unlimitedTurns').checked,
+      tts: editedTts(),
     };
     updateAgent(agent, updates);
     $('agentName').value = updates.name;
@@ -149,6 +155,7 @@ function commitChanges() {
     if (option) option.textContent = agentOptionLabel({ id: agent.id, name: updates.name });
     $('agenticTurns').value = updates.agenticTurns;
     $('agenticTurns').disabled = updates.unlimitedTurns;
+    fillAgentTts(updates.tts);
   }
   const json = settings.customJson.trim();
   if (json && settings.samplingMode === 'custom') {
@@ -190,7 +197,8 @@ $('saveAllSettings').onclick = async () => {
 
 $('resetSettings').onclick = () => {
   if (!confirm('Reset all settings to their defaults? Providers and chats are kept.')) return;
-  const keep = { providers: settings.providers, active: settings.active, agents: settings.agents, defaultAgentId: settings.defaultAgentId };
+  const keep = { providers: settings.providers, active: settings.active, agents: settings.agents,
+    defaultAgentId: settings.defaultAgentId, ttsProviders: settings.ttsProviders };
   for (const k of Object.keys(settings)) delete settings[k];
   Object.assign(settings, structuredClone(DEFAULTS), keep);
   saveSettings(); applyUiPrefs(); fillSettings(); renderHints();
@@ -311,6 +319,11 @@ $('importSettings').onchange = (e) => {
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('the file is not a settings object');
       delete obj.reasoningEffort;
       delete obj.sendReasoningEffort;
+      if (guestMode()) {
+        delete obj.providers;
+        delete obj.active;
+        delete obj.ttsProviders;
+      }
       normalizeSampling(obj);
       importSettings(obj);
       if (!Array.isArray(settings.providers)) settings.providers = [];
@@ -373,6 +386,7 @@ function fillSettings() {
   renderProviderList();
   renderCtxNote();
   fillAgentEditor();
+  if (settingsTab !== 'tts' || $('settings').classList.contains('hidden')) fillTtsProviderEditor();
   renderToolGroups();
   renderModelPop();
   renderReasonPop();
@@ -382,6 +396,7 @@ function fillSettings() {
 // Saved-provider list inside the Settings sheet.
 function renderProviderList() {
   const el = $('provList');
+  $('provNew').hidden = $('popAddProv').hidden = guestMode();
   if (!settings.providers.length) { el.innerHTML = '<p class="muted">No providers saved yet.</p>'; return; }
   el.innerHTML = settings.providers.map((p) => `
     <div class="prov-item" data-id="${esc(p.id)}">
@@ -389,7 +404,7 @@ function renderProviderList() {
         <b>${esc(p.name || p.baseUrl || 'unnamed')}</b>
         <span class="kind">${esc(p.preset)}</span>
         <span class="grow"></span>
-        <button class="ghost sm" data-act="edit">edit</button>
+        ${guestMode() ? '' : '<button class="ghost sm" data-act="edit">edit</button>'}
       </div>
       <div class="sub">
         ${esc(p.baseUrl || '—')} · ${p.models.length} model${p.models.length === 1 ? '' : 's'}
@@ -986,6 +1001,13 @@ async function fetchIntoProvider(p) {
 /* ------------------------------- agents ------------------------------- */
 let editingAgentId = '';
 const editedAgent = () => agentFor(settings, { agentId: editingAgentId });
+function editedTts() {
+  const providerId = $('agentTtsProvider').value;
+  return normalizeTtsSelection({
+    providerId, enabled: !!providerId && $('agentTtsEnabled').checked, requireSpeech: $('agentTtsRequired').checked,
+    voice: providerId === editedAgent()?.tts?.providerId ? $('agentTtsVoice').value : '',
+  });
+}
 const updateAgent = (agent, updates) => {
   settings.agents = settings.agents.map((profile) => profile === agent ? { ...profile, ...updates } : profile);
 };
@@ -1003,9 +1025,161 @@ function fillAgentEditor() {
   $('systemPrompt').value = agent.systemPrompt;
   $('agenticTurns').value = agent.agenticTurns;
   $('unlimitedTurns').checked = $('agenticTurns').disabled = agent.unlimitedTurns;
+  fillAgentTts(agent.tts);
   $('makeDefaultAgent').disabled = agent.id === settings.defaultAgentId;
   $('deleteAgent').disabled = settings.agents.length <= 1;
 }
+
+function fillAgentTts(selection) {
+  const tts = normalizeTtsSelection(selection);
+  const provider = settings.ttsProviders.find(({ id }) => id === tts.providerId);
+  $('agentTtsSettings').hidden = guestMode();
+  $('agentTtsProvider').innerHTML = ttsProviderOptions('Select a provider');
+  $('agentTtsProvider').value = provider?.id || '';
+  const voices = provider?.voices || [];
+  $('agentTtsVoice').innerHTML = '<option value="">Provider default</option>' + voices.map((voice) =>
+    `<option value="${esc(voice)}">${esc(voice)}</option>`).join('');
+  $('agentTtsVoice').value = voices.includes(tts.voice) ? tts.voice : '';
+  $('agentTtsVoice').disabled = !provider;
+  $('agentTtsEnabled').checked = !!provider && tts.enabled;
+  $('agentTtsEnabled').disabled = !provider;
+  $('agentTtsRequired').checked = tts.requireSpeech;
+  $('agentTtsRequired').disabled = !provider || !tts.enabled;
+  $('testAgentTts').disabled = !provider || testingTts;
+  $('agentTtsStatus').textContent = '';
+}
+
+let editingTtsProviderId = '';
+let ttsProviderEditorVersion = 0;
+let ttsEditorModels = [];
+let testingTts = false;
+
+function ttsProviderOptions(placeholder) {
+  return `<option value="">${esc(placeholder)}</option>` + settings.ttsProviders.map(({ id, name }) =>
+    `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+}
+
+function fillTtsProviderEditor() {
+  ttsProviderEditorVersion++;
+  $('ttsSettingsTab').classList.toggle('hidden', guestMode());
+  const provider = settings.ttsProviders.find(({ id }) => id === editingTtsProviderId);
+  editingTtsProviderId = provider?.id || '';
+  $('ttsProviderProfile').innerHTML = ttsProviderOptions('New provider');
+  $('ttsProviderProfile').value = editingTtsProviderId;
+  $('deleteTtsProvider').disabled = !provider;
+  $('ttsProviderName').value = provider?.name || '';
+  $('ttsProviderEndpoint').value = provider?.endpoint || '';
+  $('ttsProviderModel').value = provider?.model || '';
+  ttsEditorModels = provider?.models || [];
+  renderTtsModelOptions();
+  $('ttsProviderKey').value = provider?.apiKey || '';
+  $('ttsProviderVoices').value = provider?.voices.join('\n') || '';
+  $('ttsProviderStatus').textContent = '';
+}
+
+function renderTtsModelOptions() {
+  $('ttsProviderModels').innerHTML = ttsEditorModels.map((id) => `<option value="${esc(id)}"></option>`).join('');
+}
+
+$('fetchTtsProvider').onclick = async () => {
+  const version = ttsProviderEditorVersion;
+  const endpoint = $('ttsProviderEndpoint').value.trim();
+  const apiKey = $('ttsProviderKey').value.trim();
+  const status = $('ttsProviderStatus');
+  const button = $('fetchTtsProvider');
+  const stillEditing = () => version === ttsProviderEditorVersion && endpoint === $('ttsProviderEndpoint').value.trim()
+    && apiKey === $('ttsProviderKey').value.trim();
+  button.disabled = true;
+  status.textContent = 'Fetching models and voices…';
+  try {
+    const speechEndpoint = ttsEndpoint(endpoint).href;
+    const { models, voices } = await api('tts/discover', 'POST', { endpoint: speechEndpoint, apiKey });
+    if (!stillEditing()) return;
+    if (models.ids) {
+      ttsEditorModels = models.ids;
+      renderTtsModelOptions();
+      if (!$('ttsProviderModel').value.trim() && models.ids.length === 1) $('ttsProviderModel').value = models.ids[0];
+    }
+    if (voices.ids) {
+      const voiceField = $('ttsProviderVoices');
+      voiceField.value = normalizeTtsProvider({ voices: [...voiceField.value.split('\n'), ...voices.ids] }).voices.join('\n');
+    }
+    const modelStatus = models.ids ? `${models.ids.length} ${models.ids.length === 1 ? 'model' : 'models'} found.` : `Models unavailable (${models.error}).`;
+    const voiceStatus = voices.ids ? `${voices.ids.length} ${voices.ids.length === 1 ? 'voice' : 'voices'} found.` : `Voices unavailable (${voices.error}).`;
+    status.textContent = `${modelStatus} ${voiceStatus}`;
+  } catch (error) {
+    if (stillEditing()) status.textContent = error.message;
+  } finally {
+    if (!stillEditing() && version === ttsProviderEditorVersion) status.textContent = '';
+    button.disabled = false;
+  }
+};
+
+$('ttsProviderProfile').onchange = (event) => {
+  editingTtsProviderId = event.target.value;
+  fillTtsProviderEditor();
+};
+$('newTtsProvider').onclick = () => {
+  editingTtsProviderId = '';
+  fillTtsProviderEditor();
+  $('ttsProviderName').focus();
+};
+$('saveTtsProvider').onclick = async () => {
+  const status = $('ttsProviderStatus');
+  try {
+    const provider = normalizeTtsProvider({
+      id: editingTtsProviderId || uid(), name: $('ttsProviderName').value, endpoint: $('ttsProviderEndpoint').value,
+      model: $('ttsProviderModel').value, apiKey: $('ttsProviderKey').value, models: ttsEditorModels,
+      voices: $('ttsProviderVoices').value.split('\n'),
+    });
+    if (!provider.name) throw new Error('Enter a provider name.');
+    provider.endpoint = ttsEndpoint(provider.endpoint).href;
+    if (editingTtsProviderId) settings.ttsProviders = settings.ttsProviders.map((item) => item.id === provider.id ? provider : item);
+    else settings.ttsProviders = [...settings.ttsProviders, provider];
+    editingTtsProviderId = provider.id;
+    fillTtsProviderEditor();
+    fillAgentTts(editedAgent()?.tts);
+    if (saveSettings()) {
+      await flushSettings();
+      if (editingTtsProviderId === provider.id) status.textContent = 'Provider saved.';
+    }
+  } catch (error) { status.textContent = error.message; }
+};
+$('deleteTtsProvider').onclick = async () => {
+  const provider = settings.ttsProviders.find(({ id }) => id === editingTtsProviderId);
+  if (!provider || !confirm(`Delete “${provider.name}”? Agents using it will have TTS turned off.`)) return;
+  settings.ttsProviders = settings.ttsProviders.filter(({ id }) => id !== provider.id);
+  settings.agents = settings.agents.map((agent) => agent.tts?.providerId === provider.id ? {
+    ...agent, tts: normalizeTtsSelection({ requireSpeech: agent.tts.requireSpeech }),
+  } : agent);
+  fillTtsProviderEditor();
+  fillAgentTts(editedAgent()?.tts);
+  try {
+    if (saveSettings()) await flushSettings();
+    renderThread();
+  } catch (error) { $('ttsProviderStatus').textContent = error.message; }
+};
+
+$('testAgentTts').onclick = async () => {
+  const agentId = editingAgentId;
+  const selection = editedTts();
+  const config = resolveTts(settings.ttsProviders, selection);
+  if (!config) return;
+  const button = $('testAgentTts');
+  const status = $('agentTtsStatus');
+  testingTts = true;
+  button.disabled = true;
+  status.textContent = 'Generating audio…';
+  try {
+    const played = await playSpeech(config, 'Xin chào! This is a test of the selected voice.');
+    if (editingAgentId === agentId) status.textContent = played ? 'Playing test audio.' : '';
+  } catch (error) {
+    if (editingAgentId === agentId) status.textContent = error.message;
+  } finally {
+    testingTts = false;
+    button.disabled = !$('agentTtsProvider').value;
+  }
+};
 
 export function renderAgentPicker() {
   const c = chat();

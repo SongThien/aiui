@@ -22,14 +22,20 @@ startup. The default username is `admin` and `AIUI_USERNAME` overrides it.
 Sign-in sessions are saved in the workspace and survive restarts. Opening the
 app or using a tab extends the session. It expires after 48 hours of inactivity.
 
-One server process serves one owner workspace. Every browser signed into that
-workspace sees the same chats, canvases, settings, media and alarms. The server
+Every browser signed into the owner account sees the same chats, canvases,
+settings, media and alarms. The server
 owns the chat list. Browser-only chats from older versions are ignored.
 The browser receives the latest 15 turns of each chat and lets you load earlier
 turns in batches of 15. The server keeps the complete history for replay and export.
 Persistent
 workspace records live under `data/workspace`. `AIUI_DATA` changes the parent
 directory, while `AIUI_PROVIDERS` and `AIUI_MCP` override the separate config files.
+
+To enable the `guest` account, create `data/guest-account.json` (under
+`AIUI_DATA` if configured) with a `password` string and restart AIUI. Guest
+records are stored under `data/guest`. The guest provider is read-only and uses
+`http://localhost:8112/v1` for model listing, chat completions and prompt token
+counts. The server holds any provider key and disables MCP for the guest account.
 When hosting with HTTPS, forward the original `Host` and set `AIUI_SECURE_COOKIE=1`.
 Forward WebSocket upgrades for `/api/live-chats` through the same proxy.
 `HOST` and `PORT` control the listen address and port.
@@ -472,6 +478,14 @@ uses the existing background summary requests and cached notes.
 
 **Submit answer** requires a tool-capable model. The model puts the final
 Markdown in the built-in submit_answer tool and puts its handoff in turn_summary.
+
+In Settings → TTS, add a provider with the full speech endpoint (for example,
+`http://127.0.0.1:8000/v1/audio/speech`) and any key it requires. Fetch models & voices
+loads the available IDs. You can also enter them manually. In Settings → Agent,
+select a provider and voice. Test voice checks the connection. When TTS is enabled,
+`submit_answer.speech` supplies the text to read aloud. Enable Require speech to
+make that field mandatory for this agent. Use the speaker button on a reply to
+play it again or start playback when the browser blocks autoplay.
 The thread displays the answer as a normal assistant message. If the model
 ends without submitting, AIUI adds a hidden system_request tool reply and
 gives it up to two chances to finish. **Continue** replays the saved work with

@@ -1,17 +1,26 @@
 let mode = false;
+let guest = false;
+const SESSION_EVENT = 'aiui.accountSession';
 export const serverMode = () => mode;
+export const guestMode = () => guest;
 export function useServer() { mode = true; }
 
 export async function api(path, method = 'GET', data, options = {}) {
+  const headers = new Headers(options.headers);
+  if (data !== undefined) headers.set('content-type', 'application/json');
+  if (mode && path !== 'auth/login' && path !== 'auth/session') headers.set('x-aiui-account', guest ? 'guest' : 'owner');
   const response = await fetch('/api/' + path, {
-    cache: 'no-store', method, ...options,
-    ...(data === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) }),
+    cache: 'no-store', method, ...options, headers,
+    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
   });
   const body = await response.json();
   if (!response.ok) {
     const error = new Error(body.error?.message || 'HTTP ' + response.status);
     error.status = response.status;
     throw error;
+  }
+  if (path === 'auth/login' || path === 'auth/logout') {
+    try { localStorage.setItem(SESSION_EVENT, String(Date.now())); } catch { /* storage unavailable */ }
   }
   return body;
 }
@@ -38,7 +47,7 @@ export async function login() {
   const status = document.getElementById('loginStatus');
   const app = document.getElementById('app');
   const button = form.querySelector('button');
-  const session = await api('auth/session').catch((error) => {
+  let session = await api('auth/session').catch((error) => {
     form.hidden = false;
     button.disabled = true;
     status.textContent = error.message + '. Reload to reconnect.';
@@ -54,7 +63,7 @@ export async function login() {
         button.disabled = true;
         status.textContent = '';
         try {
-          await api('auth/login', 'POST', { username: form.elements.username.value, password: form.elements.password.value });
+          session = await api('auth/login', 'POST', { username: form.elements.username.value, password: form.elements.password.value });
           form.reset();
           resolve();
         } catch (error) { status.textContent = error.message; }
@@ -65,6 +74,8 @@ export async function login() {
   form.hidden = true;
   app.inert = false;
   document.getElementById('logout').hidden = false;
+  guest = session.guest === true;
   useServer();
+  window.addEventListener('storage', (event) => { if (event.key === SESSION_EVENT) location.reload(); });
   trackSessionActivity();
 }

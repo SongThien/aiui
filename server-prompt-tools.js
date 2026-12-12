@@ -17,10 +17,10 @@ function schema(serverName, serverId, tool, builtIn = false) {
   };
 }
 
-async function promptTools(names, servers, discovered, configured = [], { omitUnavailable = false, all = false } = {}) {
+async function promptTools(names, servers, discovered, configured = [], { omitUnavailable = false, all = false, requireSpeech = false } = {}) {
   if (names == null && !all) return undefined;
   if (!all && (!Array.isArray(names) || names.some((name) => !validId(name)))) throw fail(400, 'Invalid prompt tools');
-  const [{ canvasToolDefs }, { alarmToolDefs }, { submissionTool }] = await Promise.all([
+  const [{ canvasToolDefs }, { alarmToolDefs }, { submissionToolFor }] = await Promise.all([
     import('./js/canvas-tool-core.mjs'), import('./js/alarm-definitions.mjs'), import('./js/submission.mjs'),
   ]);
   const available = new Map();
@@ -33,7 +33,7 @@ async function promptTools(names, servers, discovered, configured = [], { omitUn
   }
   add(canvasToolDefs({ serverRender: true }).map((tool) => schema('canvas', 'canvas', tool, true)));
   add(alarmToolDefs().map((tool) => schema('alarm', 'alarm', tool, true)));
-  add([submissionTool]);
+  add([submissionToolFor(requireSpeech)]);
   if (Array.isArray(configured)) add(configured);
   if (all) return [...available.values()];
   return names.flatMap((name) => {

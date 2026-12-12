@@ -7,6 +7,7 @@
 
 import { mediaLine } from './media-descriptor.mjs';
 import { handoffDetails, internalCall, submissionInstruction } from './submission.mjs';
+import { requiresSpeech } from './tts-config.mjs';
 
 export const KEEP_ATTACHMENTS = 2; // newest attachment-bearing turns stay intact
 export const TOOL_CAPS = [1200, 600, 200];   // tried in order by the strip pass
@@ -47,18 +48,21 @@ function videoParts(f, vision, nativeVideo = false) {
 }
 export { videoParts };
 
-function replaySteering(out, user, vision, nativeVideo, assistant = null) {
+function steeringPayload(user, includeFileText = true) {
   const attachments = (user.files || []).map((f) => ({
     name: f.name || 'attachment',
     type: f.mime || f.kind || 'file',
-    ...(f.kind === 'text' && f.text ? { text: cut(String(f.text), MAX_FILE_CHARS) } : {}),
+    ...(includeFileText && f.kind === 'text' && f.text ? { text: cut(String(f.text), MAX_FILE_CHARS) } : {}),
   }));
-  const request = {
+  return {
     request: user.content || '',
     attachments,
     ...(user.media?.length ? { media: user.media.map((r) => mediaLine(r)) } : {}),
   };
-  const parts = [{ type: 'text', text: JSON.stringify(request) }];
+}
+
+function replaySteering(out, user, vision, nativeVideo, assistant = null) {
+  const parts = [{ type: 'text', text: JSON.stringify(steeringPayload(user)) }];
   const videos = [];
   for (const f of user.files || []) {
     if (f.kind === 'image' && vision && f.mediaId) parts.push({ type: 'image_url', image_url: { url: 'aiui-media://' + f.mediaId } });
@@ -73,14 +77,12 @@ function replaySteering(out, user, vision, nativeVideo, assistant = null) {
   const id = `steer_${user.id}`;
   const call = { id, type: 'function', function: { name: 'user_request', arguments: '{}' } };
   // Extend the last assistant round so its reasoning stays with the call.
-  if (assistant) {
-    if (!assistant.content) assistant.content = null;
-    (assistant.tool_calls ??= []).push(call);
-  } else {
-    out.push({ role: 'assistant', content: null, tool_calls: [call] });
-  }
+  if (!assistant) out.push(assistant = { role: 'assistant', content: null });
+  if (!assistant.content) assistant.content = null;
+  (assistant.tool_calls ??= []).push(call);
   out.push({ role: 'tool', tool_call_id: id, content: parts.length === 1 ? parts[0].text : parts });
   if (videos.length) out.push({ role: 'user', content: videos });
+  return assistant;
 }
 
 export const checkpointIndex = (chat) => chat.summaryTo ? chat.messages.findIndex((m) => m.id === chat.summaryTo) : -1;
@@ -91,7 +93,8 @@ export function assistantContext(m, mode) {
   if (fold) {
     const calls = m.rounds?.length ? m.rounds.slice(0, fold.upto).flatMap((r) => r.calls || []) : (m.toolCalls || []);
     const names = [...new Set(calls.map(({ name }) => name).filter((name) => name && !internalCall(name)))].sort();
-    const field = mode === 'submit' && (m.turnSummary ? 'turnSummary' : fold.complete && m.earlySummary ? 'earlySummary' : null);
+    const field = mode === 'submit' && m.turnSummary ? 'turnSummary'
+      : mode !== 'strip' && fold.complete && m.earlySummary ? 'earlySummary' : null;
     return {
       kind: field ? 'summary' : names.length ? 'names' : 'answer',
       field: field || null,
@@ -112,11 +115,16 @@ export function assistantContext(m, mode) {
 }
 
 /* --------------------------- OpenAI-style history --------------------------- */
-export function replayChat(c, prefs, caps) {
+export function replayChat(c, prefs, caps, { startAt = 0, rawTurn = false, omitRollingSummary = false } = {}) {
   const vision = caps.vision;
   const nativeVideo = nativeVideoEnabled(prefs, caps);
   const out = [];
-  const instructions = [prefs.systemPrompt.trim(), prefs.compactMode === 'submit' && caps.tools ? submissionInstruction : ''].filter(Boolean);
+  const instructions = rawTurn ? [] : [prefs.systemPrompt.trim(), prefs.compactMode === 'submit' && caps.tools ? submissionInstruction : ''].filter(Boolean);
+  if (!rawTurn && prefs.compactMode === 'submit' && caps.tools && prefs.tts?.enabled) {
+    const speechInstruction = requiresSpeech(prefs) ? 'Always include a spoken reply in submit_answer.speech.'
+      : 'Put a spoken version of the reply in submit_answer.speech. Leave it out when the reply should be silent.';
+    instructions.push(`${speechInstruction} Use plain text in the user’s language.`);
+  }
   if (instructions.length) out.push({ role: 'system', content: instructions.join('\n\n') });
 
   // A compacted prefix rides in as one system note; turns it covers are skipped.
@@ -124,11 +132,12 @@ export function replayChat(c, prefs, caps) {
   // prior instance, to build on — not a transcript to trust over fresh output.
   const upto = checkpointIndex(c);
   // No summary marker found (covered turns were deleted): fall back to the full history.
-  if (c.summary && upto >= 0) out.push({ role: 'system', content: 'Earlier turns of this conversation were compacted into a checkpoint summary. Build on the work described here and avoid redoing it — fresh tool results below take precedence where they differ.\n\n' + c.summary });
+  if (!rawTurn && c.summary && upto >= 0) out.push({ role: 'system', content: 'Earlier turns of this conversation were compacted into a checkpoint summary. Build on the work described here and avoid redoing it — fresh tool results below take precedence where they differ.\n\n' + c.summary });
   const stripped = strippedMessageIds(c);
-  if (c.strippedSummary?.text) out.push({ role: 'system', content: 'Summary of stripped turns. This is conversation history. Use it for continuity and follow the current conversation where it differs.\n\n' + c.strippedSummary.text });
+  if (!rawTurn && !omitRollingSummary && c.strippedSummary?.text) out.push({ role: 'system', content: 'Summary of stripped turns. This is conversation history. Use it for continuity and follow the current conversation where it differs.\n\n' + c.strippedSummary.text });
 
-  const history = upto >= 0 ? c.messages.slice(upto + 1) : c.messages;
+  const history = c.messages.slice(Math.max(startAt, upto + 1));
+  const legacyTrim = history.findLast(m => m.hostedContextTrim > 0 && m.hostedTrimRounds == null);
   let steeringAnchor = null;
   for (let index = 0; index < history.length; index++) {
     const m = history[index];
@@ -141,7 +150,15 @@ export function replayChat(c, prefs, caps) {
       const start = out.length;
       const next = history[index + 1];
       const steeringFollows = next?.steering && !next.contextStripped && !stripped.has(next.id);
-      replayAssistant(out, m, prefs, caps, steeringFollows);
+      let trimPending = m.hostedContextTrim > 0 && (m === legacyTrim || m.hostedTrimRounds != null);
+      const trimBefore = index => {
+        if (trimPending && index >= (m.hostedTrimRounds ?? Infinity)) {
+          applyHistoryTrim(out, m.hostedContextTrim);
+          trimPending = false;
+        }
+      };
+      replayAssistant(out, m, prefs, caps, steeringFollows, trimBefore);
+      trimBefore(Infinity);
       if (steeringFollows) {
         for (let i = out.length - 1; i >= start; i--) {
           if (out[i].role === 'assistant') { steeringAnchor = out[i]; break; }
@@ -155,20 +172,23 @@ export function replayChat(c, prefs, caps) {
   if (vision && (c.summary || c.strippedSummary || c.messages.some((m) => m.contextStripped || assistantContext(m, prefs.compactMode)))) {
     restoreReferencedImages(out, c);
   }
-  applyHistoryTrim(out, historyTrimPasses(c));
   return out;
 }
 
 function storedImageUrls(chat) {
   const images = new Map();
-  for (const m of chat.messages) {
-    for (const file of m.files || []) {
+  const addFiles = (files) => {
+    for (const file of files || []) {
       if (file.kind !== 'image' || !file.mediaId) continue;
       const ref = 'aiui-media://' + file.mediaId;
       images.set(ref, ref);
     }
+  };
+  for (const m of chat.messages) {
+    addFiles(m.files);
     const calls = m.rounds?.length ? m.rounds.flatMap((round) => round.calls || []) : m.toolCalls || [];
     for (const call of calls) {
+      addFiles(call.steering?.files);
       const refs = (call.media || []).filter(({ kind }) => kind === 'image');
       const urls = call.images || [];
       for (const [index, url] of urls.entries()) {
@@ -221,8 +241,10 @@ function restoreReferencedImages(messages, chat) {
   }
 }
 
-function replayAssistant(out, m, prefs, { vision, think }, steeringFollows) {
-  const keep = think && !prefs.dropReasoning;
+function replayAssistant(out, m, prefs, caps, steeringFollows, trimBefore) {
+  const keep = caps.think && !prefs.dropReasoning;
+  const nativeVideo = nativeVideoEnabled(prefs, caps);
+  const replayFrom = start => replayRounds(out, m.rounds, start, m.rounds.length, caps.vision, keep, nativeVideo, trimBefore);
   const fold = m.contextFold;
   const context = assistantContext(m, prefs.compactMode);
   if (fold) {
@@ -232,7 +254,7 @@ function replayAssistant(out, m, prefs, { vision, think }, steeringFollows) {
       const answer = m.rounds?.length ? m.rounds.slice(fold.upto, m.contextResumeFrom).map((round) => round.text || '').filter(Boolean).join('\n\n') : m.content;
       if (answer) out.push({ role: 'assistant', content: answer });
       if (m.contextResumeFrom != null) {
-        for (const round of m.rounds.slice(m.contextResumeFrom)) replayRound(out, round, vision, keep);
+        replayFrom(m.contextResumeFrom);
       }
       return;
     }
@@ -240,7 +262,7 @@ function replayAssistant(out, m, prefs, { vision, think }, steeringFollows) {
   if (!fold && context?.kind === 'answer') {
     out.push({ role: 'assistant', content: m.contextAnswerOnly });
     if (m.contextResumeFrom != null) {
-      for (const round of m.rounds.slice(m.contextResumeFrom)) replayRound(out, round, vision, keep);
+      replayFrom(m.contextResumeFrom);
     }
     return;
   }
@@ -249,7 +271,7 @@ function replayAssistant(out, m, prefs, { vision, think }, steeringFollows) {
       const folded = compactedCallList(m);
       out.push({ role: 'assistant', content: `[SummaryTool] ${context.text}${folded ? `\n\nCompacted tool calls (${compactedCalls(m).length} already done, do not repeat): ${folded}` : ''}` });
     }
-    for (const round of m.rounds.slice(context?.rawFrom ?? 0)) replayRound(out, round, vision, keep);
+    replayFrom(context?.rawFrom ?? 0);
   } else {
     const legacy = steeringFollows && keep && m.thinking ? { [m.thinkField || 'reasoning_content']: m.thinking } : null;
     if (!m.content && m.toolCalls?.length) {
@@ -262,17 +284,32 @@ function historyCall({ id, name, args }) {
   return { id, type: 'function', function: { name, arguments: args } };
 }
 
+function replayRounds(out, rounds, from, upto, vision, keep, nativeVideo, trimBefore) {
+  let assistant;
+  for (let i = from; i < upto; i++) {
+    trimBefore?.(i);
+    const round = rounds[i];
+    const steering = round.calls?.[0]?.steering;
+    if (steering) assistant = replaySteering(out, steering, vision, nativeVideo, assistant);
+    else assistant = replayRound(out, round, vision, keep) || assistant;
+  }
+}
+
 function replayRound(out, round, vision, keep) {
   const reasoning = keep && round.think ? { [round.field || 'reasoning_content']: round.think } : null;
   if (!round.calls?.length) {
-    if (round.text || reasoning) out.push({ role: 'assistant', content: round.text || '', ...reasoning });
-    return;
+    if (!round.text && !reasoning) return;
+    const assistant = { role: 'assistant', content: round.text || '', ...reasoning };
+    out.push(assistant);
+    return assistant;
   }
-  out.push({ role: 'assistant', content: round.text || null, tool_calls: round.calls.map(historyCall), ...reasoning });
+  const assistant = { role: 'assistant', content: round.text || null, tool_calls: round.calls.map(historyCall), ...reasoning };
+  out.push(assistant);
   for (const tc of round.calls) {
     const imgs = vision && tc.images?.length ? tc.images.map((url) => ({ type: 'image_url', image_url: { url } })) : [];
     out.push({ role: 'tool', tool_call_id: tc.id, content: imgs.length ? [{ type: 'text', text: tc.result || '' }, ...imgs] : (tc.result || '') });
   }
+  return assistant;
 }
 
 function replayMessage(out, m, vision, nativeVideo) {
@@ -424,7 +461,8 @@ export function renderTranscript(msgs, includeStoredDetails = false) {
         if (r.text) lines.push(`ASSISTANT: ${r.text}`);
         for (const tc of r.calls || []) {
           lines.push(`TOOL CALL ${tc.name}(${tc.args}):`);
-          if (tc.result != null) lines.push(`TOOL RESULT: ${typeof tc.result === 'string' ? tc.result : JSON.stringify(tc.result)}`);
+          if (tc.steering) lines.push(`TOOL RESULT: ${JSON.stringify(steeringPayload(tc.steering, includeStoredDetails))}`);
+          else if (tc.result != null) lines.push(`TOOL RESULT: ${typeof tc.result === 'string' ? tc.result : JSON.stringify(tc.result)}`);
         }
       }
       if (!m.rounds?.length && m.content) lines.push(`ASSISTANT: ${m.content}`);
@@ -471,13 +509,20 @@ export function stripSummaryTokenLimit(value) {
   return tokens > 0 && Number.isFinite(tokens) ? Math.min(16384, Math.max(128, tokens)) : DEFAULT_STRIP_SUMMARY_TOKENS;
 }
 
-export function strippedSummaryPrompt(chat, ids, maxChars, maxTokens = DEFAULT_STRIP_SUMMARY_TOKENS, fromOriginal = false) {
+export function strippedSummaryPrompt(chat, ids, maxChars, maxTokens = DEFAULT_STRIP_SUMMARY_TOKENS, fromOriginal = false, mode) {
   const selected = new Set(ids);
   const entries = chat.messages.filter(message => selected.has(message.id));
   const previous = fromOriginal ? '' : chat.strippedSummary?.text || '';
   const perEntry = Math.max(1, Math.floor((maxChars - previous.length) / Math.max(1, entries.length)));
   const transcript = entries.map(message => {
-    const text = renderTranscript([message], fromOriginal);
+    const replay = !fromOriginal && message.role === 'assistant' && assistantContext(message, mode);
+    const text = replay?.kind === 'summary'
+      ? [`ASSISTANT HANDOFF: ${replay.text}`, renderTranscript([{
+        ...message, rounds: replay.rawFrom === Infinity ? message.rounds?.slice(replay.upto, message.contextResumeFrom)
+          : message.rounds?.slice(replay.rawFrom),
+        content: replay.rawFrom === Infinity ? message.content : '',
+      }])].filter(Boolean).join('\n\n')
+      : renderTranscript([message], fromOriginal);
     if (text.length <= perEntry) return text;
     const half = Math.floor(perEntry / 2);
     return text.slice(0, Math.ceil(perEntry / 2)) + '\n[…]\n' + (half ? text.slice(-half) : '');
@@ -527,7 +572,7 @@ export function replaySummary(c, prefs, caps, a, from, upto) {
   const handoff = previousHandoff(a, from);
   if (handoff) req.push({ role: 'assistant', content: handoff });
 
-  for (const round of a.rounds.slice(from, upto)) replayRound(req, round, vision, keep);
+  replayRounds(req, a.rounds, Math.max(0, from), Math.min(upto, a.rounds.length), vision, keep, nativeVideo);
   if (vision && handoff) restoreReferencedImages(req, c);
   req.push({ role: 'user', content: SUMMARIZE_NUDGE });
   return req;

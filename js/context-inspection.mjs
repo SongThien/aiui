@@ -69,7 +69,7 @@ export function inspectContext(chat, mode) {
     const rawRounds = rounds.filter(({ index }) => !fold || index >= fold.rawFrom);
     let cached;
     if (fold) {
-      entry = add('rounds:' + message.id, { ...fold, title: 'Tool rounds · Turn ' + turn,
+      entry = add('rounds:' + message.id, { ...fold, title: (rounds.length ? 'Tool rounds · Turn ' : 'Summary · Turn ') + turn,
         assistantId: message.id, coveredRounds, rawRounds, refs: [ref] });
     }
     if (message.turnSummary?.trim() && fold?.field !== 'turnSummary') {
@@ -94,7 +94,7 @@ export function summaryTarget(chat, entry) {
   if (entry.key === 'checkpoint') return { owner: chat, field: 'summary', scope: entry.ids };
   if (entry.key === 'stripped') return { owner: chat, field: 'strippedSummary', scope: entry.ids };
   const owner = chat.messages.find(({ id }) => id === entry.assistantId);
-  if (!owner || !entry.field || !entry.upto || entry.upto > (owner.rounds?.length || 0)) return null;
+  if (!owner?.rounds?.length || !entry.field || !Number.isInteger(entry.upto) || entry.upto < 0 || entry.upto > owner.rounds.length) return null;
   return { owner, field: entry.field, scope: [entry.upto] };
 }
 

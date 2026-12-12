@@ -13,7 +13,7 @@ import { renderChatList, renderHints, renderLiveProgress, renderThread, renderTo
 import { onSync } from './sync.js';
 import { EMPTY_SAMPLING_NUMS, normalizeSampling } from './sampling.js';
 import { modelReasoning } from './sampling-core.mjs';
-import { api, serverMode } from './server-api.js';
+import { api, guestMode, serverMode } from './server-api.js';
 import { createChatSync } from './chat-sync.js';
 import { connectLiveChats } from './live-socket.js';
 
@@ -108,6 +108,7 @@ let settings = {
   customJson: '',          // merged into chat requests in custom mode
   customCss: '',           // applied to this page
   agents: [],
+  ttsProviders: [],
 };
 /* Snapshot of the shipped defaults — Settings → “Reset to default” restores this.
    load() only ever mutates `settings`, never this. */
@@ -198,7 +199,7 @@ const dbAll = (d) => new Promise((resolve) => {
 async function loadChats() {
   if (serverMode()) {
     await serverChats.pull(chats, () => false, new Set());
-    if (!localStorage.getItem('aiui.serverMigration')) {
+    if (!guestMode() && !localStorage.getItem('aiui.serverMigration')) {
       const known = new Set(chats.map((item) => item.id));
       for (const id of known) await canvasDocGet(id, { migrate: true });
       await migrateLocalMedia(known);
@@ -240,7 +241,9 @@ async function loadChats() {
 
 async function load() {
   let saved = {};
-  try { saved = JSON.parse(localStorage.getItem(LS.settings) || '{}'); } catch { /* first run */ }
+  if (!guestMode()) {
+    try { saved = JSON.parse(localStorage.getItem(LS.settings) || '{}'); } catch { /* first run */ }
+  }
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) saved = {};
   if (serverMode()) {
     const remote = await api('settings');
@@ -566,9 +569,10 @@ export async function refreshAgentSettings() {
     const remote = await api('settings');
     // A newer local save takes precedence over this read.
     if (!remote || serverSettingsTimer || pending !== serverSettingsPending) return;
-    const { agents, defaultAgentId } = normalizeAgentSettings(remote);
-    if (settings.defaultAgentId === defaultAgentId && JSON.stringify(settings.agents) === JSON.stringify(agents)) return;
-    Object.assign(settings, { agents, defaultAgentId });
+    const { agents, defaultAgentId, ttsProviders } = normalizeAgentSettings(remote);
+    if (settings.defaultAgentId === defaultAgentId && JSON.stringify(settings.agents) === JSON.stringify(agents)
+      && JSON.stringify(settings.ttsProviders) === JSON.stringify(ttsProviders)) return;
+    Object.assign(settings, { agents, defaultAgentId, ttsProviders });
     renderHints();
     renderToolGroups();
   };
@@ -580,6 +584,7 @@ let syncTimer = 0;
 let providerWrite = Promise.resolve();
 let provStamp = Number(localStorage.getItem(LS.provStamp) || 0); // when the local provider list last changed
 function syncProviders() {
+  if (guestMode()) return;
   clearTimeout(syncTimer);
   provStamp = Date.now();
   if (!serverMode()) try { localStorage.setItem(LS.provStamp, String(provStamp)); } catch { /* quota */ }
@@ -926,10 +931,10 @@ export async function updateSavedContextSummary(c, head, edit) {
   return serverChats.updateSummary(c, head, edit);
 }
 
-export async function compactEarlierChatTurns(c, limit, caps) {
+export async function compactEarlierChatTurns(c) {
   if (!chatHistoryOffset(c)) return false;
   if (!await flushServerChats()) return false;
-  try { return await serverChats.compactEarlier(c, limit, caps); }
+  try { return await serverChats.compactEarlier(c); }
   catch (error) {
     notify(error.message, 'warn', { id: 'compact-earlier-' + c.id, title: 'Earlier turns could not be compacted' });
     return false;
@@ -1009,6 +1014,7 @@ function switchChat(id) {
   if (id !== activeId) {
     composerDraft().text = $('input').value;
     $('input').value = composerDraft(id).text;
+    closeBusySendMenu();
   }
   activeId = id;
   syncHash(id);
@@ -1085,19 +1091,24 @@ function setBusy(on, id = activeId) {
 function paintBusy() {
   busy = running();
   const remote = isRemoteRunning(activeId);
+  const managedRemote = remote && !!serverManagedRun(activeId);
   const hasDraft = !!($('input').value.trim() || getPending().length);
+  const showFollowUp = hasDraft && (busy || managedRemote);
   // the last message's Continue button is for an idle chat — see thread.css
   document.body.classList.toggle('run-active', busy || remote);
   $('btnSend').classList.toggle('hidden', busy || remote);
   $('btnSend').disabled = remote;
-  $('btnStop').classList.toggle('hidden', remote ? false : (!busy || hasDraft));
-  $('btnBusySend').classList.toggle('hidden', !busy || !hasDraft);
-  $('btnBusySend').disabled = remote;
-  $('busySendMenu').classList.add('hidden');
-  $('btnBusySend').setAttribute('aria-expanded', 'false');
-  $('input').placeholder = remote ? 'Answering…' : busy ? 'Message while the agent is working…'
+  $('btnStop').classList.toggle('hidden', !(busy || remote) || showFollowUp);
+  $('btnBusySend').classList.toggle('hidden', !showFollowUp);
+  if (!showFollowUp) closeBusySendMenu();
+  $('input').placeholder = busy || managedRemote ? 'Message while the agent is working…' : remote ? 'Answering…'
     : settings.enterToSend === false ? 'Message… (Ctrl+Enter to send)'
     : 'Message… (Enter to send, Shift+Enter for a new line)';
+}
+
+function closeBusySendMenu() {
+  $('busySendMenu').classList.add('hidden');
+  $('btnBusySend').setAttribute('aria-expanded', 'false');
 }
 
 function refreshComposerSendState() { paintBusy(); }
@@ -1148,7 +1159,10 @@ export async function finishServerTurn(c, id) {
   if (!chats.includes(c)) return;
   await serverChats.rebase(c);
   if (serverRuns.get(c.id)?.id === id) serverRuns.delete(c.id);
-  if (activeId === c.id) void loadCanvas({ silent: true });
+  if (activeId === c.id) {
+    paintBusy();
+    void loadCanvas({ silent: true });
+  }
 }
 export function serverLiveMessage(chatId, message) {
   const run = serverRuns.get(chatId);

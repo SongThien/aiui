@@ -1,4 +1,5 @@
-import { assistantContext } from './prompt-data.mjs';
+import { assistantContext, checkpointIndex, strippedMessageIds, stripSummaryTokenLimit } from './prompt-data.mjs';
+import { startsChatTurn } from './chat-window.mjs';
 import { compactMode } from './submission.mjs';
 
 export const KEEP_ROUNDS = 1;
@@ -23,6 +24,72 @@ export function compactionAllowance(window, prefs) {
 
 export function keptToolRounds(prefs) {
   return Math.max(1, Math.min(12, Math.floor(Number(prefs.compactRounds)) || KEEP_ROUNDS));
+}
+
+export async function planEarlierTurnSummary(chat, prefs, limit, measure, { used, includeStripped = false } = {}) {
+  const covered = strippedMessageIds(chat);
+  const checkpoint = checkpointIndex(chat);
+  const starts = chat.messages.flatMap((message, index) => startsChatTurn(message) ? [index] : []);
+  const maxTokens = Math.min(stripSummaryTokenLimit(prefs.stripSummaryTokens), Math.floor(limit / 2));
+  const maxChars = Math.min(24000, (limit - maxTokens) * 2);
+  if (maxTokens < 1 || maxChars < 1) return null;
+  const earlier = [];
+  for (let i = 0; i + 1 < starts.length; i++) {
+    if (starts[i] <= checkpoint) continue;
+    const fresh = chat.messages.slice(starts[i], starts[i + 1]).filter(({ id }) => !covered.has(id));
+    if (!fresh.length) continue;
+    const alreadyStripped = fresh.every(({ contextStripped }) => contextStripped);
+    if (!alreadyStripped || includeStripped) earlier.push({ start: starts[i], fresh, alreadyStripped });
+  }
+  if (!earlier.length) return null;
+
+  const current = starts.at(-1);
+  let keepFrom = current;
+  const visible = earlier.filter((turn) => !turn.alreadyStripped);
+  if (visible.length && await measure(current, true) <= limit * 0.7) {
+    const keepLimit = Math.floor(limit * 0.9);
+    if (used <= keepLimit) {
+      keepFrom = visible[0].start;
+    } else {
+      for (const { start } of visible.toReversed()) {
+        if (await measure(start, false) > keepLimit) break;
+        keepFrom = start;
+      }
+    }
+  }
+  const ids = earlier.flatMap(({ start, fresh, alreadyStripped }) =>
+    start < keepFrom || alreadyStripped ? fresh.map(({ id }) => id) : []);
+  return ids.length ? { ids, maxChars, maxTokens } : null;
+}
+
+export function useSavedToolSummary(message, prefs) {
+  if (message.role !== 'assistant' || message.contextStripped) return false;
+  const mode = compactMode(prefs.compactMode);
+  const rounds = message.rounds || [];
+  const upto = rounds.findLastIndex(({ calls }) => calls?.length) + 1;
+  const replay = assistantContext(message, mode);
+  if (replay?.rawFrom === Infinity) return false;
+  const submitted = mode === 'submit' && !message.aborted && message.turnSummary?.trim()
+    && (upto || rounds.some(({ think }) => think)) && rounds.slice(upto).some(({ text }) => text?.trim());
+  if (submitted || (mode === 'strip' && upto)) {
+    applyToolCompaction(message, { kind: 'submitted', upto });
+    return true;
+  }
+  if (!upto) return false;
+  const cached = Object.keys(message.prefetched || {}).map(Number)
+    .filter((count) => count >= upto && count <= rounds.length && message.prefetched[count]?.trim())
+    .sort((a, b) => a - b).find((count) => message.aborted || !rounds.slice(upto, count).some(({ text }) => text));
+  const summary = cached != null ? message.prefetched[cached] : message.roundsFrom === upto ? message.earlySummary : null;
+  if (!summary?.trim()) return false;
+  if (message.aborted) {
+    if (cached == null || cached <= (replay?.rawFrom ?? 0)) return false;
+    applyToolCompaction(message, { kind: 'summary', upto: cached }, summary);
+    return true;
+  }
+  // Keep the final answer in the replay even if its round had reasoning.
+  applyToolCompaction(message, { kind: 'summary', upto }, summary);
+  message.contextFold = { upto, complete: true };
+  return true;
 }
 
 // Prefer the configured tail. When compaction is required and that tail

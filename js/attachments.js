@@ -192,14 +192,17 @@ async function sampledVideo(f, fps, signal) {
   return { ...(duration ? { duration } : {}), frames: frames.map((x) => x.dataUrl), frameTimes: frames.map((x) => x.t) };
 }
 
-export async function sampleDeferredVideoFrames(c, prefs, caps, signal) {
+export async function sampleDeferredVideoFrames(c, prefs, caps, signal, pendingSteering) {
   const fps = Math.max(0, Number(prefs.videoFps) || 0);
   if (nativeVideoEnabled(prefs, caps) || !caps.vision || !fps) return;
   const covered = c.summaryTo ? c.messages.findIndex((m) => m.id === c.summaryTo) : -1;
   const stripped = new Set(c.strippedSummary?.ids || []);
-  for (const message of c.messages.slice(covered + 1)) {
+  const messages = c.messages.slice(covered + 1);
+  if (pendingSteering) messages.push(pendingSteering);
+  for (const message of messages) {
     if (message.contextStripped || stripped.has(message.id)) continue;
-    for (const file of message.files || []) {
+    const steeringFiles = (message.rounds || []).flatMap((round) => round.calls?.[0]?.steering?.files || []);
+    for (const file of [...(message.files || []), ...steeringFiles]) {
       if (!file.framesDeferred || file.kind !== 'video' || !file.dataUrl?.startsWith('data:')) continue;
       signal.throwIfAborted();
       const blob = await (await fetch(file.dataUrl, { signal })).blob();

@@ -6,6 +6,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
+import { agentPrefs, normalizeAgentSettings } from '../js/agents.mjs';
+
+const migrated = normalizeAgentSettings({ defaultAgentId: 'a', agents: [
+  { id: 'a', name: 'First', tts: { endpoint: 'http://localhost/speech', voice: 'first', enabled: true } },
+  { id: 'b', name: 'Second', tts: { endpoint: 'http://localhost/speech', voice: 'second', enabled: true, requireSpeech: true } },
+] });
+assert.equal(migrated.ttsProviders.length, 1);
+assert.deepEqual(migrated.ttsProviders[0].voices, ['first', 'second']);
+assert.equal(agentPrefs(migrated, { agentId: 'b' }).tts.voice, 'second');
+assert.equal(agentPrefs(migrated, { agentId: 'b' }).tts.requireSpeech, true);
+assert.deepEqual(normalizeAgentSettings(migrated), migrated);
 
 const work = mkdtempSync(join(tmpdir(), 'aiui-submission-'));
 const port = 5332;
@@ -34,7 +45,12 @@ try {
   browser = await chromium.launch({ executablePath: process.env.AIUI_CHROMIUM_PATH });
   const page = await browser.newPage();
   const errors = [];
+  const speechRequests = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  await page.route('**/api/tts', (route) => {
+    speechRequests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 502, json: { error: { message: 'Test TTS unavailable' } } });
+  });
   await page.route('https://cdn.jsdelivr.net/**', (route) => route.abort());
   await page.route('**/mock/chat/completions/input_tokens', (route) => {
     const { messages } = route.request().postDataJSON();
@@ -55,7 +71,7 @@ try {
     }
     if (!body.stream && (user.startsWith('Newly stripped turns:') || user.startsWith('Previous summary:'))) {
       const findings = user.match(/fact-[A-Z]+/g) || [];
-      await route.fulfill({ json: { choices: [{ message: { content: [...new Set(findings)].join(', ') } }] } });
+      await route.fulfill({ json: { choices: [{ message: { content: [...new Set(findings)].join(', ') || 'Earlier turns summarized.' } }] } });
       return;
     }
     if (!body.stream && user.includes('Write a concise handoff summary')) {
@@ -98,7 +114,8 @@ try {
       await route.fulfill({ json: { choices: [{ message: { content: 'Unsubmitted draft' } }] } });
       return;
     }
-    const answer = JSON.stringify({ answer: '**Submitted answer**', turn_summary: 'Saved handoff note' });
+    const answer = JSON.stringify({ answer: '**Submitted answer**', turn_summary: 'Saved handoff note',
+      ...(user === 'Submit now' ? { speech: 'Xin chào, đây là lời thoại.' } : {}) });
     const prefix = { tool_calls: [{ index: 0, id: 'submit-one', function: { name: 'submit_', arguments: answer.slice(0, 12) } }] };
     const suffix = { tool_calls: [{ index: 0, function: { name: 'answer', arguments: answer.slice(12) } }] };
     const frame = (delta) => 'data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n';
@@ -110,9 +127,29 @@ try {
   await page.locator('#settings [data-tab=general]').click();
   assert.equal(await page.locator('#compactMode').inputValue(), 'background');
   await page.locator('#compactMode').selectOption('submit');
+  await page.locator('#ttsSettingsTab').click();
+  await page.locator('#ttsProviderName').fill('Shared TTS');
+  await page.locator('#ttsProviderEndpoint').fill(base + '/mock/v1/audio/speech');
+  await page.locator('#ttsProviderVoices').fill('agent-voice\nsecond-voice');
+  await page.locator('#saveTtsProvider').click();
+  await page.waitForFunction(() => document.querySelector('#ttsProviderStatus').textContent.length > 0);
+  assert.equal(await page.locator('#ttsProviderStatus').textContent(), 'Provider saved.');
   await page.locator('#settings [data-tab=agent]').click();
   await page.locator('#agenticTurns').fill('1');
   await page.locator('#agenticTurns').press('Tab');
+  await page.locator('#agentTtsProvider').selectOption({ label: 'Shared TTS' });
+  await page.locator('#agentTtsVoice').selectOption('agent-voice');
+  await page.locator('#agentTtsEnabled').check();
+  const firstAgent = await page.locator('#agentProfile').inputValue();
+  await page.locator('#addAgent').click();
+  const secondAgent = await page.locator('#agentProfile').inputValue();
+  await page.locator('#agentTtsProvider').selectOption({ label: 'Shared TTS' });
+  await page.locator('#agentTtsVoice').selectOption('second-voice');
+  await page.locator('#agentProfile').selectOption(firstAgent);
+  assert.equal(await page.locator('#agentTtsVoice').inputValue(), 'agent-voice');
+  await page.locator('#agentProfile').selectOption(secondAgent);
+  assert.equal(await page.locator('#agentTtsVoice').inputValue(), 'second-voice');
+  await page.locator('#agentProfile').selectOption(firstAgent);
   await page.locator('#closeSettings').click();
   await page.evaluate(async () => {
     const { mcpTools } = await import('/js/mcp.js');
@@ -130,7 +167,9 @@ try {
       .filter((node) => node.textContent === 'Submitted answer').length === expected, index + 1);
     const sent = requests.slice(before);
     assert.equal(sent.length, index + 1);
-    assert.ok(sent[0].tools.some((tool) => tool.function.name === 'submit_answer'));
+    const submitTool = sent[0].tools.find((tool) => tool.function.name === 'submit_answer');
+    assert.equal(submitTool.function.parameters.properties.speech.type, 'string');
+    assert.equal(submitTool.function.parameters.properties.voice, undefined);
     assert.match(sent[0].messages[0].content, /Finish every turn by calling submit_answer/);
     if (index) {
       assert.equal(sent[1].messages.at(-2).tool_calls[0].function.name, 'system_request');
@@ -144,6 +183,16 @@ try {
     assert.equal(history.filter((entry) => entry.turnSummary === 'Saved handoff note').length, index + 1);
     assert.doesNotMatch(JSON.stringify(history), /submit_answer|system_request|Unsubmitted draft/);
   }
+
+  assert.equal(speechRequests.length, 1);
+  assert.equal(speechRequests[0].input, 'Xin chào, đây là lời thoại.');
+  assert.equal(speechRequests[0].config.voice, 'agent-voice');
+  assert.equal(await page.getByRole('button', { name: 'Read aloud' }).count(), 1);
+  assert.equal(await page.getByText('Xin chào, đây là lời thoại.').count(), 0);
+  await page.locator('#openSettings').click();
+  await page.locator('#agentTtsEnabled').uncheck();
+  await page.locator('#closeSettings').click();
+  assert.equal(await page.getByRole('button', { name: 'Read aloud' }).count(), 0);
 
   await page.locator('.turn-summary-preview').last().click();
   const turnPreview = page.getByRole('dialog', { name: 'Turn summary' });
@@ -179,9 +228,9 @@ try {
     const { settings } = await import('/js/state.js');
     const { contextWindow } = settings;
     const c = { id: 'retry-prefix', messages: [
-      { role: 'user', content: 'Earlier question' },
-      { role: 'assistant', content: 'Earlier answer '.repeat(2_000) },
-      { role: 'user', content: 'Current question' },
+      { id: 'earlier-question', role: 'user', content: 'Earlier question' },
+      { id: 'earlier-answer', role: 'assistant', content: 'Earlier answer '.repeat(2_000) },
+      { id: 'current-question', role: 'user', content: 'Current question' },
     ] };
     const options = { tools: [submissionTool] };
     try {
@@ -328,7 +377,7 @@ try {
   assert.equal(requests.length, countBefore);
   assert.deepEqual(compacted.strip.slice(0, 3).map((message) => message.content), ['Prompt 0', '[Tools called] demo__check', 'Answer 0']);
   assert.doesNotMatch(JSON.stringify(compacted.strip), /Private result 0|Private reasoning 0|Handoff/);
-  assert.equal(compacted.strip.filter((message) => message.role === 'tool').length, 4);
+  assert.equal(compacted.strip.filter((message) => message.role === 'tool').length, 2);
   assert.match(JSON.stringify(compacted.submit), /\[SummaryTool\] Handoff 0/);
   assert.doesNotMatch(JSON.stringify(compacted.submit), /Private result 0/);
   const rolling = await page.evaluate(async () => {
@@ -354,8 +403,8 @@ try {
   assert.match(finalSummary?.content, /fact-FIRST.*fact-THIRD/s);
   assert.ok(rolling.second.some(message => message.role === 'user' && message.content.startsWith('fact-LATEST')));
   assert.ok(rolling.ids.includes('u-FIRST') && rolling.ids.includes('u-THIRD'));
-  const updates = requests.filter(({ messages }) => messages[0]?.content?.startsWith('Update the running summary'));
-  assert.deepEqual(updates.map(request => request.max_tokens), [640, 640]);
+  const updates = requests.filter(({ messages }) => messages[0]?.content?.startsWith('Update the running summary')).slice(-2);
+  assert.deepEqual(updates.map(request => request.max_tokens), [512, 512]);
   assert.match(updates[1].messages[1].content, /Previous summary:\n.*fact-FIRST.*Newly stripped turns:.*fact-THIRD/s);
   await page.evaluate(async () => {
     const { chat } = await import('/js/state.js');

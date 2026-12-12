@@ -21,7 +21,7 @@ function matchRegex(pattern, output) {
   });
 }
 
-function createAlarms(workspace, invoke, providerStore) {
+function createAlarms(workspace, invoke, providerStore, restricted = false) {
   const { store, record, changed } = workspace;
   const live = new Set();
   const detached = new Set();
@@ -121,7 +121,7 @@ function createAlarms(workspace, invoke, providerStore) {
     const signal = AbortSignal.timeout(120000);
     const complete = async (context) => {
       const response = await fetch(endpoint, {
-        method: 'POST', headers, signal,
+        method: 'POST', headers, signal, redirect: restricted ? 'error' : 'follow',
         body: JSON.stringify({ model, messages: context, stream: false, ...(canSubmit ? { tools: [submissionTool] } : {}) }),
       });
       if (!response.ok) throw new Error('HTTP ' + response.status);

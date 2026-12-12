@@ -130,8 +130,8 @@ try {
     // Old user/assistant turns disappear oldest-first as complete pairs. A
     // tool turn's user prompt stays with the raw turn.
     const oldTurnIds = ['u0', 'u1', 'u3'];
-    const promptFlags = oldTurnIds.map((id) => !!c.messages.find((m) => m.id === id).contextStripped);
-    const answerFlags = ['a0', 'a1', 'a3'].map((id) => !!c.messages.find((m) => m.id === id).contextStripped);
+    const promptFlags = oldTurnIds.map((id) => c.strippedSummary?.ids.includes(id));
+    const answerFlags = ['a0', 'a1', 'a3'].map((id) => c.strippedSummary?.ids.includes(id));
     const firstKept = promptFlags.indexOf(false);
     const oldestTurnsStripped = promptFlags[0] && (firstKept < 0 || promptFlags.slice(firstKept).every((v) => !v));
     const turnPairsStripped = promptFlags.every((v, i) => v === answerFlags[i]);
@@ -195,10 +195,9 @@ try {
       { id: 'mc-u2', role: 'user', content: 'Resume the work' },
       { id: 'mc-a2', role: 'assistant', rounds: [toolRound('fresh-tool-output', 100)] },
     ] };
-    const autoSkippedRecent = !await ctx.compact(manual, p);
     const manualFoldedRecent = await ctx.compact(manual, p, { manual: true });
     const manualReplay = textOf(ctx.buildMessages(manual, p));
-    const manualRecentOk = autoSkippedRecent && manualFoldedRecent
+    const manualRecentOk = manualFoldedRecent
       && manualReplay.includes('Previous handoff') && manualReplay.includes('Previous final answer')
       && manualReplay.includes('Resume the work') && manualReplay.includes('fresh-tool-output')
       && !manualReplay.includes('old-tool-output') && manual.messages[1].rounds.length === 2;
@@ -226,9 +225,8 @@ try {
     const scafTo1 = scaf.summaryTo;
     const scafAfter1 = await ctx.peekAsync(scaf, p, []);
     const scafReplay = textOf(ctx.buildMessages(scaf, p));
-    const scafAnswerOnly = scaf.messages[1].contextAnswerOnly === scaf.messages[1].rounds[1].text
-      && scafReplay.includes('scFinal') && !scafReplay.includes('[SummaryTool]') && !scafReplay.includes('scR1')
-      && scafReplay.includes('scaf-u') && scafCalls.length === 0;
+    const scafOldTurnSaved = scaf.strippedSummary?.ids.includes('su') && scaf.strippedSummary.ids.includes('sa2')
+      && !scafReplay.includes('scR1') && scafCalls.length === 1;
     const scafRecent = scafReplay.includes('scaf-t3') && scafReplay.includes('scaf-a3') && !scaf.summaryTo;
     const scafLive = sal.roundsFrom === 0 && scafReplay.includes('scL1');
 
@@ -249,7 +247,7 @@ try {
     aborted.messages.push({ id: 'abu', role: 'user', content: filler(300, 'aborted-u'), ts: 0 });
     aborted.messages.push({
       id: 'aba', role: 'assistant', content: '',
-      rounds: [toolRound('abR1', 700), toolRound('abR2', 700), { text: filler(80, 'ab-partial'), calls: [] }],
+      rounds: [toolRound('abR1', 6500), toolRound('abR2', 6500), { text: filler(80, 'ab-partial'), calls: [] }],
       aborted: true, roundsFrom: 0, ts: 1,
     });
     const abortedCalls = [];
@@ -337,10 +335,10 @@ try {
     tail.messages.push({ id: 'tal', role: 'assistant', content: '', rounds: [toolRound('tR1', 2400), toolRound('tR2', 2400)], roundsFrom: 0 });
     const tailCalls = [];
     window.fetch = (...args) => { const u = String(args[0]); if (u.includes('/chat/completions') && !u.includes('input_tokens')) tailCalls.push(u); return realFetch(...args); };
-    const tailOk = await ctx.compact(tail, p, { force: true });
+    const tailOk = await ctx.compact(tail, p, { force: true, activeTurn: true, tools });
     window.fetch = realFetch;
-    const tailTurnFlags = Array.from({ length: 10 }, (_, i) => !!tail.messages.find((m) => m.id === 'tu' + i).contextStripped);
-    const tailAnswerFlags = Array.from({ length: 10 }, (_, i) => !!tail.messages.find((m) => m.id === 'ta' + i).contextStripped);
+    const tailTurnFlags = Array.from({ length: 10 }, (_, i) => tail.strippedSummary?.ids.includes('tu' + i));
+    const tailAnswerFlags = Array.from({ length: 10 }, (_, i) => tail.strippedSummary?.ids.includes('ta' + i));
     const tailFirstKept = tailTurnFlags.indexOf(false);
     const tailOldestFirst = tailTurnFlags.some(Boolean)
       && (tailFirstKept < 0 || tailTurnFlags.slice(tailFirstKept).every((v) => !v));
@@ -348,7 +346,7 @@ try {
     const tailPairsConsistent = tailTurnFlags.every((v, i) => v === tailAnswerFlags[i]);
     const tailReplayMatches = Array.from({ length: 10 }, (_, i) => tailReplay.includes(`tail-a${i} `) === !tailTurnFlags[i]).every(Boolean);
     const promptStripOk = tailOk && tailOldestFirst && tailPairsConsistent && tailReplayMatches
-      && tailReplay.includes('tail-live ') && tailCalls.length === 0;
+      && tailReplay.includes('tail-live ') && tailCalls.length > 0 && !tail.messages.at(-1).roundsFrom;
 
     // prefix fingerprint: a provider reuses its cached prefill only while the
     // request prefix is byte-stable — the fingerprint must keep an append-only
@@ -404,13 +402,19 @@ try {
       && threadChildren[0] === 'turn' && threadChildren[1] === 'ctx-bar' && threadChildren[2] === 'turn';
     const summaryIconPresent = !!document.querySelector('[data-mid="bar-a1"] .summary-cache');
     const roundsNoticeRemoved = !document.querySelector('.rounds-note');
+    // A paginated chat retains summary metadata even when its source turns aren't loaded.
+    renderChat.messages = renderChat.messages.slice(2);
+    renderChat.strippedSummary = { text: 'Older work', ids: ['bar-u0', 'bar-a0'] };
+    renderer.renderThread();
+    const ctxBarBeforeLoadedTurns = document.querySelector('.thread-inner > .ctx-bar + .turn')
+      ?.querySelector('[data-mid="bar-u1"]') != null;
 
     return {
       window: b.window, limit: b.limit, allowance, used0: s0.used, used1: s1.used, crossedAt,
       untouched, grown, compacted: s1.compacted,
       oldestTurnsStripped, turnPairsStripped, answersMatchTurns, liveVerbatim, liveRaw, fitsAllowance,
       protectOk, reqLen: after.length,
-      scafAnswerOnly, scafCalls: scafCalls.length, scafRecent, scafLive, scafForce, scafForceFits, scafForceOk, scafAfter: scafAfter.used,
+      scafOldTurnSaved, scafCalls: scafCalls.length, scafRecent, scafLive, scafForce, scafForceFits, scafForceOk, scafAfter: scafAfter.used,
       scafDebug: { to1: scafTo1, used1: scafAfter1.used, to: scaf.summaryTo, answerOnly: !!scaf.messages[1].contextAnswerOnly, from: scaf.messages[1].roundsFrom || 0, liveFrom: sal.roundsFrom || 0, head: scafReplay.slice(0, 300), forceHead: scafForceText.slice(0, 300) },
       abortedSummary, abortedCalls: abortedCalls.length,
       activeSummary, activeCalls: activeCalls.length, activeFrom: activeAssistant.roundsFrom || 0, repeatedFold,
@@ -420,7 +424,7 @@ try {
       promptStripOk, tailCalls: tailCalls.length, tailStripped: tailTurnFlags.filter(Boolean).length,
       fpAppend, fpEdit,
       imgBefore: imgBefore.used, imgAfter: imgAfter.used, imgAllowance, imgOk,
-      ctxBarAtBoundary, threadChildren, summaryIconPresent, roundsNoticeRemoved,
+      ctxBarAtBoundary, ctxBarBeforeLoadedTurns, threadChildren, summaryIconPresent, roundsNoticeRemoved,
       replay: after.map((m) => m.role + '|' + (typeof m.content === 'string' ? m.content.slice(0, 60) : JSON.stringify(m.content).slice(0, 60))).join('\n'),
       state: c.messages.map((m) => `${m.id}:${m.role}${m.contextStripped ? ' stripped' : ''}${m.rounds ? ` rounds=${m.rounds.length} from=${m.roundsFrom || 0}${m.earlySummary ? ' note' : ''}` : ' plain'}`).join(' '),
       summaryTo: c.summaryTo,
@@ -428,7 +432,7 @@ try {
     };
   }, { mockBase: `http://localhost:${MOCK}` });
 
-  if (!out.promptStripOk || !out.eagerFold || !out.scafAnswerOnly || !out.scafForce || !out.abortedSummary || !out.activeSummary) {
+  if (!out.promptStripOk || !out.eagerFold || !out.scafOldTurnSaved || !out.scafForce || !out.abortedSummary || !out.activeSummary) {
     console.log('debug replay:\n' + (out.replay || '') + '\nstate: ' + (out.state || '') + '\nsummaryTo: ' + (out.summaryTo || 'null') + '\ncross: ' + JSON.stringify(out.cross) + '\nscaf: ' + JSON.stringify(out.scafDebug));
   }
 
@@ -439,7 +443,7 @@ try {
   ok('compaction leaves the live tool turn raw', out.liveRaw);
   ok('the live turn\u2019s request stays verbatim at any fold depth', out.liveVerbatim);
   ok('the prompt fits the compact-keep allowance', out.fitsAllowance, `used=${out.used1} <= ${out.allowance}+200`);
-  ok('a cache miss replays only the user prompt and final answer without generation', out.scafAnswerOnly, `completion calls=${out.scafCalls}`);
+  ok('without a handoff, the older complete turn goes into the rolling summary', out.scafOldTurnSaved, `completion calls=${out.scafCalls}`);
   ok('recent plain turns stay verbatim', out.scafRecent);
   ok('the live turn keeps its freshest round', out.scafLive);
   ok('a forced press folds a re-inflated turn back under the floor', out.scafForce && out.scafForceFits, `ok=${out.scafForceOk}, used=${out.scafAfter}, floor=${out.allowance}`);
@@ -459,8 +463,9 @@ try {
     out.imgOk && out.imgAfter <= out.imgAllowance + 700 && out.imgBefore > out.imgAllowance * 3,
     `before=${out.imgBefore}, after=${out.imgAfter}, allowance=${out.imgAllowance}`);
   ok('the context bar marks the boundary after stripped history', out.ctxBarAtBoundary, JSON.stringify(out.threadChildren));
+  ok('the context bar precedes loaded turns when its summarized turns are outside the window', out.ctxBarBeforeLoadedTurns);
   ok('summarized messages show a cache icon instead of the folded-rounds line', out.summaryIconPresent && out.roundsNoticeRemoved);
-  ok('a long turn tail strips oldest-first as complete pairs without generation', out.promptStripOk, `stripped=${out.tailStripped}, completion calls=${out.tailCalls}`);
+  ok('a long turn tail is summarized oldest-first as complete pairs', out.promptStripOk, `stripped=${out.tailStripped}, completion calls=${out.tailCalls}`);
   ok('the calibration anchor stays in its own chat', out.anchorOk, `other=${out.otherChat}, grown=${out.sameChatGrown}, shrank=${out.shrank}`);
   ok('no page errors', pageErrors.length === 0, pageErrors[0] || '');
 } catch (err) {

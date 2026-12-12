@@ -91,16 +91,15 @@ try {
   ok('an edit that finds nothing is an error', miss.isError, brief(miss.text));
 
   /* --------------------------------- ranges --------------------------------- */
-  const doc = 'keep one\nuse X here\nkeep two\nuse X again';
+  const doc = 'keep one\n  use X here\nkeep two\nuse X again';
   await putDoc(doc, 'plaintext');
   const slice = await call('read', { from: 2, to: 3 });
-  ok('read returns a 1-based line range, numbered',
-    slice.text.includes('2│use X here') && slice.text.includes('3│keep two') && !slice.text.includes('keep one'), brief(slice.text));
+  ok('read returns a 1-based line range verbatim', slice.text === '  use X here\nkeep two', brief(slice.text));
   ok('reading past the end is an error', (await call('read', { from: 99 })).isError);
 
   const sc = (await call('search', { q: 'use X' })).text;
   ok('search lists the matching lines with a count',
-    sc.startsWith('2 matches on 2 lines') && sc.includes('2│use X here') && sc.includes('4│use X again'), brief(sc));
+    sc.startsWith('2 matches on 2 lines') && sc.includes('2│  use X here') && sc.includes('4│use X again'), brief(sc));
   ok('search is case-insensitive by default', (await call('search', { q: 'USE X' })).text.startsWith('2 matches'));
   ok('search ignoreCase:false misses', (await call('search', { q: 'USE X', ignoreCase: false })).text.startsWith('No match'));
   const noMatch = await call('search', { q: 'zzz' });
@@ -113,13 +112,21 @@ try {
   /* ---------------------------------- edit ---------------------------------- */
   const scoped = await call('edit', { find: 'use X', replace: 'USE Y', from: 3, to: 4 });
   ok('an edit scoped to a range leaves the rest alone',
-    scoped.text.includes('1 occurrence in lines 3-4') && (await call('read', {})).text === 'keep one\nuse X here\nkeep two\nUSE Y again', brief(scoped.text));
+    scoped.text.includes('1 occurrence on original line 4') && (await call('read', {})).text === 'keep one\n  use X here\nkeep two\nUSE Y again', brief(scoped.text));
   const outside = await call('edit', { find: 'use X', replace: 'no', from: 1, to: 1 });
   ok('a find outside the range refuses, with a hint',
     outside.isError && outside.text.includes('does appear outside lines 1-1'), brief(outside.text));
   await putDoc(doc, 'plaintext');
   await call('edit', { find: 'use X', replace: 'U', all: true, from: 2, to: 2 });
-  ok('all:true stays inside the range', (await call('read', {})).text === 'keep one\nU here\nkeep two\nuse X again');
+  ok('all:true stays inside the range', (await call('read', {})).text === 'keep one\n  U here\nkeep two\nuse X again');
+  await putDoc('before\nX X\nskip\nX', 'plaintext');
+  const all = await call('edit', { find: 'X', replace: 'Y\nZ', all: true });
+  ok('all:true reports original lines even when replacements add lines',
+    all.text.includes('3 occurrences on original lines 2, 4') && (await call('read', {})).text === 'before\nY\nZ Y\nZ\nskip\nY\nZ', brief(all.text));
+  await putDoc(doc, 'plaintext');
+  const multiline = await call('edit', { find: slice.text, replace: 'merged' });
+  ok('edit accepts a raw slice and reports the original lines it spans',
+    multiline.text.includes('1 occurrence on original lines 2-3') && (await call('read', {})).text === 'keep one\nmerged\nuse X again', brief(multiline.text));
   await putDoc('a$&b', 'plaintext');
   await call('edit', { find: 'a$&b', replace: 'x$&y' });
   ok('the replacement is literal ($& not expanded)', (await call('read', {})).text === 'x$&y');

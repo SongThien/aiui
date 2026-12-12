@@ -124,7 +124,11 @@
 .follow-ups li { display: flex; align-items: center; gap: 8px; padding: 0 6px 0 10px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); font-size: 13px; }
 .follow-ups li + li { margin-top: 4px; }
 .follow-up-mode { color: var(--muted-fg); flex: none; }
-.follow-up-preview { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.follow-up-details { flex: 1; min-width: 0; padding: 4px 0; }
+.follow-up-preview, .follow-up-file { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.follow-up-files { display: flex; flex-wrap: wrap; gap: 4px; }
+.follow-up-preview + .follow-up-files { margin-top: 3px; }
+.follow-up-file { max-width: 100%; padding: 1px 5px; background: var(--secondary); border-radius: 4px; font-size: 12px; }
 .follow-ups .icon-btn { flex: none; }
 
 .composer-hint { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 11.5px; color: var(--fg-faint); padding: 8px 4px 0; min-width: 0; }

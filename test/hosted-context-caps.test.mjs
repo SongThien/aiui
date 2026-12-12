@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { HostedContextManager } from '../js/server-context.mjs';
 import { estimatePrompt } from '../js/prompt-estimate.mjs';
-import { replayChat } from '../js/prompt-data.mjs';
+import { replayChat, strippedSummaryPrompt } from '../js/prompt-data.mjs';
+import { planEarlierTurnSummary, useSavedToolSummary } from '../js/compaction-policy.mjs';
 import { storedPrompt } from '../server-prompt.js';
 
 const images = Array.from({ length: 29 }, (_, i) => ({
@@ -14,92 +15,71 @@ const original = [
   ...Array.from({ length: 10 }, () => ({ role: 'tool', content: 't'.repeat(1_000) })),
 ];
 const round = (tokens) => ({ text: '', think: '', calls: [{ name: 'demo', args: '{}', result: 'ok' }], usage: { prompt_tokens: tokens }, ms: 1 });
-const setup = (autoCompact = true, { saved, previous = [], count, messages = original } = {}) => {
+const setup = (autoCompact = true, { saved, previous = [], count, messages = original, replay = false, model } = {}) => {
   const assistant = saved ? structuredClone(saved) : { id: 'fixture', role: 'assistant', rounds: [], content: '', thinking: '', toolCalls: [] };
   let head = 0, misses = 0, summaries = 0;
+  let meta;
+  const summaryKinds = [];
+  const record = () => ({ head, value: { ...meta, providerId: 'fixture-provider', messages: [...previous, assistant] } });
   const context = new HostedContextManager({
     run: { assistant, controller: new AbortController() },
     continued: !!saved,
     source: { delta: { kind: 'chat', caps: { ctx: 262144 } } },
     toolNames: [],
-    record: () => ({ head, value: { messages: [...previous, assistant] } }),
-    checkpoint: () => { head++; },
+    record,
+    checkpoint: (_, history) => {
+      if (history) {
+        assert.equal(history.head, head);
+        if (history.meta) meta = history.meta;
+        else previous = previous.slice(0, history.keep).concat(history.messages.slice(0, -1));
+      }
+      head++;
+    },
     prefsFor: () => ({ autoCompact, compactMode: 'submit', compactAt: 85, compactKeep: 24, compactRounds: 5, disabledTools: [] }),
     getPrompt: ({ delta }, url) => ({
       target: url || 'http://mock/v1/chat/completions',
-      messages: delta.kind === 'summary' ? [{ role: 'user', content: 'Summarize prior work.' }] : structuredClone(messages),
+      generation: { model },
+      kind: delta.kind,
+      messages: delta.kind === 'summary' ? [{ role: 'user', content: 'Summarize prior work.' }]
+        : delta.kind === 'stripped-summary' ? strippedSummaryPrompt(record().value, delta.ids, delta.maxChars, delta.maxTokens, false, 'submit')
+        : replay ? replayChat(record().value, { systemPrompt: '', compactMode: 'submit' }, { think: true }, {
+          startAt: delta.fromTurn == null ? 0 : record().value.messages.findIndex(({ id }) => id === delta.fromTurn),
+          rawTurn: delta.rawTurn, omitRollingSummary: delta.omitRollingSummary,
+        })
+          : structuredClone(messages),
     }),
     getTools: () => [],
     providerMessages: (value) => value,
     publish: () => {},
-    readPromptJson: ({ target }, payload) => {
+    readPromptJson: ({ target, kind }, payload) => {
       if (target.endsWith('/input_tokens')) { misses++; return count ? { input_tokens: count(payload) } : null; }
+      summaryKinds.push(kind);
+      if (kind === 'stripped-summary') {
+        const transcript = payload.at(-1).content;
+        assert.match(transcript, /ASSISTANT HANDOFF: Handoff 0/);
+        assert.match(transcript, /Final answer 0/);
+        assert.doesNotMatch(transcript, /Current request|old raw tool result/);
+      }
       summaries++; return { choices: [{ message: { content: 'Keep the handoff.' } }] };
     },
   });
-  return { context, assistant, counts: () => ({ misses, summaries }) };
+  return { context, assistant, record, summaryKinds, counts: () => ({ misses, summaries }) };
 };
 const request = (context, retryingOverflow = false) => context.prepareRequest({ retryingOverflow });
 
-const { context, assistant, counts } = setup();
-const full = await request(context);
-assert.deepEqual(full.messages, original);
-context.appendAssistantRound(round(223600));
-context.appendAssistantRound(round(223600));
-const compacted = await request(context);
-assert(estimatePrompt(compacted.messages) < estimatePrompt(full.messages) * 0.5);
-assert.equal(assistant.earlySummary, 'Keep the handoff.');
-context.appendAssistantRound(round(79974));
-const following = await request(context);
-assert(JSON.stringify(following.messages) === JSON.stringify(compacted.messages), 'next tool round must not expand the compacted prompt');
-assert.equal(assistant.earlySummary, 'Keep the handoff.');
-assert.deepEqual(counts(), { misses: 1, summaries: 1 }, 'short next round should not summarize again');
-assert.deepEqual(following.messages[1].content, original[1].content, 'image attachments are not pruned by the sticky text caps');
-assert.equal(original[2].reasoning_content.length, 10000);
-
-// Only the checkpoint survives a new hosted run (server and browser restart).
-const resumed = setup(true, { saved: assistant });
-assert.deepEqual((await request(resumed.context)).messages, compacted.messages);
-assert.equal(resumed.counts().summaries, 0);
-
-// Older chats have no trim metadata; a previously compacted turn is fitted
-// even when the cold estimator does not realize it would replay at 244K.
-const legacy = structuredClone(assistant);
-delete legacy.hostedContextTrim;
-legacy.rounds = [round(244000)];
-legacy.roundsFrom = 0;
-const cold = setup(true, { saved: legacy });
-const coldFirst = await request(cold.context);
-assert(estimatePrompt(coldFirst.messages) < 65000);
-assert.equal(cold.counts().summaries, 0, 'sole/latest outstanding round must not be summarized');
-assert.deepEqual(coldFirst.messages[1].content, original[1].content);
-
-// Also exercise a tokenizer that can see the full 244K on the first request.
-const exact = setup(true, { saved: legacy, count: (payload) => Math.ceil(estimatePrompt(payload) * 1.65) });
-const exactFirst = await request(exact.context);
-assert(exactFirst.stats.exact && exactFirst.stats.used < 222822);
-assert(exact.counts().misses > 1, 'check the final fitted request too');
-assert.equal(exact.counts().summaries, 0);
-
-const impossible = setup(true, { saved: legacy, messages: [{ role: 'user', content: 'x'.repeat(1_200_000) }] });
+const plain = setup(false);
+assert.deepEqual((await request(plain.context)).messages, original);
+await assert.rejects(request(plain.context, true), /Context window exceeded/);
+assert.equal(plain.assistant.hostedContextTrim, undefined);
+const impossible = setup(true, { messages: [{ role: 'user', content: 'x'.repeat(1_200_000) }] });
 await assert.rejects(request(impossible.context), /Context window exceeded/);
-
-// A new message after restart is not a Continue. The previous turn's saved
-// trim must still be the floor, even if the cold estimate looks small enough.
-const stoppedBeforeReply = setup(true, { previous: [assistant] });
-const separateTurn = await request(stoppedBeforeReply.context);
-assert.deepEqual(separateTurn.messages, compacted.messages);
-assert.equal(stoppedBeforeReply.counts().summaries, 0);
-assert.equal(stoppedBeforeReply.assistant.rounds.length, 0);
-const crossTurnStop = setup(true, { saved: stoppedBeforeReply.assistant, previous: [assistant] });
-assert.deepEqual((await request(crossTurnStop.context)).messages, compacted.messages);
 
 // Browser replay and the actual server prompt builder agree. Serving or
 // previewing a saved chat may not expand previously shortened messages.
 const savedChat = { id: 'saved_chat', messages: [
   { role: 'user', content: 'Previous request', files: [{ kind: 'image', mediaId: 'test-image' }] },
   { role: 'assistant', content: 'x'.repeat(12_000), hostedContextTrim: 5 },
-  { role: 'user', content: 'Next turn' },
+  { id: 'next-turn', role: 'user', content: 'Next turn' },
 ] };
 const caps = { vision: true, ctx: 262144 };
 const serverBuilt = await storedPrompt({ record: () => ({ value: savedChat, head: 'v1' }), store: { get: () => ({}) } },
@@ -111,12 +91,98 @@ assert.deepEqual(serverBuilt.messages.slice(-3), clientReplay);
 assert.equal(clientReplay[0].content[1].image_url.url, 'aiui-media://test-image');
 assert(clientReplay[1].content.length < 500);
 assert.equal(savedChat.messages[1].content.length, 12_000);
+// Appending a fifth tool result used to retroactively shorten the first one.
+const toolTurn = { role: 'assistant', hostedContextTrim: 5, hostedTrimRounds: 1, rounds: [] };
+const scopedChat = { messages: [...savedChat.messages, toolTurn] };
+let prefix = [];
+for (let i = 0; i < 8; i++) {
+  const next = round(1500);
+  next.calls[0].result = 'result '.repeat(600);
+  toolTurn.rounds.push(next);
+  const replay = replayChat(scopedChat, { systemPrompt: '' }, caps);
+  assert.deepEqual(replay.slice(0, prefix.length), prefix);
+  assert.equal(replay.at(-1).content, next.calls[0].result);
+  prefix = replay;
+}
+const rawTurn = await storedPrompt({ record: () => ({ value: savedChat, head: 'v1' }), store: { get: () => ({}) } },
+  { providers: [{ baseUrl: 'http://mock/v1', model: 'test' }] },
+  { chatId: savedChat.id, head: 'v1', delta: { kind: 'chat', caps, fromTurn: 'next-turn', rawTurn: true } });
+assert.deepEqual(rawTurn.messages, [{ role: 'user', content: 'Next turn' }]);
+const chatWithSummary = { ...savedChat, strippedSummary: { text: 'Earlier handoff', ids: [] } };
+const projection = replayChat(chatWithSummary, { systemPrompt: 'Instructions' }, caps, { startAt: 2, omitRollingSummary: true });
+assert.deepEqual(projection.map(({ content }) => content), ['Instructions', 'Next turn']);
 
-const overflow = setup(false);
-assert.deepEqual((await request(overflow.context)).messages, original, 'a new turn starts without sticky caps');
-const retried = await request(overflow.context, true);
-assert.equal(overflow.assistant.hostedContextTrim, 5, 'save truncation before any response tokens arrive');
-assert(estimatePrompt(retried.messages) < estimatePrompt(original));
-overflow.context.appendAssistantRound(round(76000));
-assert(JSON.stringify((await request(overflow.context)).messages) === JSON.stringify(retried.messages), 'overflow fallback must not expand either');
-console.log('PASS  Hosted compact/overflow text limits carry across tool rounds without changing saved history or images');
+const previous = [
+  { id: 'old-user', role: 'user', content: 'Earlier request' },
+  { id: 'old-assistant', role: 'assistant', turnSummary: 'Handoff 0',
+    rounds: [
+      { ...round(0), think: 'r'.repeat(900_000), calls: [{ name: 'demo', args: '{}', result: 'old raw tool result' }] },
+      { text: 'Final answer 0', think: 'old final reasoning', calls: [] },
+    ] },
+  { id: 'new-user', role: 'user', content: 'Current request' },
+];
+const turns = { messages: ['oldest', 'older', 'recent', 'current'].map((id) => ({ id, role: 'user' })) };
+const keepTarget = 24_000;
+const probes = [];
+const measured = (current) => (startAt, rawTurn) => {
+  probes.push([startAt, rawTurn]);
+  return rawTurn ? current : [30_000, 21_601, 21_600, current][startAt];
+};
+assert.deepEqual((await planEarlierTurnSummary(turns, {}, keepTarget, measured(16_801), { used: 20_000 })).ids,
+  ['oldest', 'older', 'recent']);
+assert.deepEqual(probes.splice(0), [[3, true]], 'heavy current turn skips trying older turns');
+assert.deepEqual((await planEarlierTurnSummary(turns, {}, keepTarget, measured(16_800))).ids, ['oldest', 'older']);
+assert.deepEqual(probes, [[3, true], [2, false], [1, false]], 'keep the newest suffix until the first turn would exceed 90%');
+const reasoningTurn = { role: 'assistant', turnSummary: 'Reasoned handoff',
+  rounds: [{ text: 'Answer from reasoning', think: 'Private reasoning', calls: [] }] };
+assert(useSavedToolSummary(reasoningTurn, { compactMode: 'submit' }));
+assert.deepEqual(replayChat({ messages: [reasoningTurn] }, { compactMode: 'submit', systemPrompt: '' }, { think: true })
+  .map(({ content }) => content), ['[SummaryTool] Reasoned handoff', 'Answer from reasoning']);
+const active = { id: 'active', role: 'assistant', content: '', thinking: '', toolCalls: [], rounds: [round(0), round(0)] };
+const longHistory = setup(true, { previous, saved: active, replay: true, count: estimatePrompt });
+const firstShortPrompt = await request(longHistory.context);
+assert(firstShortPrompt.stats.used < 65000);
+assert(firstShortPrompt.messages.some(({ content }) => content === '[SummaryTool] Handoff 0'));
+assert(firstShortPrompt.messages.some(({ content }) => content === 'Final answer 0'));
+assert.doesNotMatch(JSON.stringify(firstShortPrompt.messages), /old final reasoning|old raw tool result/);
+assert.equal(firstShortPrompt.messages.filter(({ role }) => role === 'tool').length, 2);
+assert.equal(longHistory.counts().summaries, 0);
+// The active turn alone exceeds 70% of Keep, but stage one already fits.
+const stageOneOnly = setup(true, { previous, saved: active, replay: true,
+  count: payload => payload.some(m => m.reasoning_content?.length > 800000) ? 240000 : 60000 });
+await request(stageOneOnly.context);
+assert.deepEqual(stageOneOnly.summaryKinds, []);
+assert.equal(stageOneOnly.assistant.roundsFrom, undefined);
+const persisted = longHistory.record().value.messages.slice(0, -1);
+assert.deepEqual(persisted[1].contextFold, { upto: 1, complete: true });
+assert.equal(persisted[1].rounds[0].think.length, 900_000);
+const followingTurn = setup(true, { previous: persisted, saved: active, replay: true, count: estimatePrompt });
+assert.deepEqual((await request(followingTurn.context)).messages, firstShortPrompt.messages);
+
+const largeEarlierTurn = [{ ...previous[0], content: 'Earlier request ' + 'x'.repeat(900_000) }, ...previous.slice(1)];
+const trimEarlier = setup(true, { previous: largeEarlierTurn, saved: active, replay: true, count: estimatePrompt });
+const afterTurns = await request(trimEarlier.context);
+assert.deepEqual(trimEarlier.summaryKinds, ['stripped-summary']);
+assert.deepEqual(trimEarlier.record().value.strippedSummary.ids, ['old-user', 'old-assistant']);
+assert.equal(afterTurns.messages.filter(({ role }) => role === 'tool').length, 2);
+assert(afterTurns.messages.some(({ content }) => content === 'Current request'));
+assert.equal(trimEarlier.assistant.earlySummary, undefined);
+
+const largeActive = { ...active, rounds: [{ ...round(0), think: 'a'.repeat(900_000) }, round(0)] };
+const allPhases = setup(true, { previous: largeEarlierTurn, saved: largeActive, replay: true, count: estimatePrompt });
+const afterRounds = await request(allPhases.context);
+assert.deepEqual(allPhases.summaryKinds, ['stripped-summary', 'summary']);
+assert.equal(allPhases.assistant.roundsFrom, 1);
+assert.equal(afterRounds.messages.filter(({ role }) => role === 'tool').length, 1);
+
+const rawBelowThreshold = [{ role: 'user', content: 'x'.repeat(720_000) }];
+const measuredTurn = setup(false, { model: 'calibrated', messages: rawBelowThreshold });
+assert((await request(measuredTurn.context)).stats.used < 222822);
+measuredTurn.context.appendAssistantRound(round(239696));
+assert.equal(measuredTurn.assistant.hostedPromptCalibration.actual, 239696);
+const nextTurn = setup(false, { previous: [measuredTurn.assistant], model: 'calibrated', messages: rawBelowThreshold });
+assert.equal((await request(nextTurn.context)).stats.used, 239696);
+const changedModel = setup(false, { previous: [measuredTurn.assistant], model: 'other', messages: rawBelowThreshold });
+assert((await request(changedModel.context)).stats.used < 222822);
+
+console.log('PASS  Hosted compaction stages, append-only replay, and hard limits');

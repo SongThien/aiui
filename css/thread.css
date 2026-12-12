@@ -52,6 +52,10 @@
 .msg.assistant .avatar { background: var(--primary); color: var(--primary-fg); border-color: transparent; }
 .msg.tool .avatar { background: var(--secondary); color: var(--warn); }
 .msg-body { flex: 1; min-width: 0; }
+.msg.assistant-joined { display: grid; grid-template-columns: auto minmax(0, 1fr); row-gap: 6px; }
+.assistant-joined > :is(.msg-body, .assistant-continuation, .ctx-divider) { grid-column: 2; min-width: 0; }
+.assistant-continuation > .avatar, .assistant-continuation > .msg-body > .msg-head > .who { display: none; }
+.assistant-continuation > .msg-body > .msg-head > .act { margin-inline-start: auto; }
 
 /* -------------------------------------------------- turn grouping ---------
    A turn is one user message plus everything the model did after it, so the
@@ -304,6 +308,26 @@ html.compact-steps .tool-item .kv pre { font-size: 11.5px; padding: 6px 8px; max
 html.compact-steps .tool-item .pics, html.compact-steps .tool-item .tool-media { padding: 0 6px 6px 14px; }
 html.compact-steps .rounds-cap { font-size: 12px; padding: 6px 10px; margin: 6px 0; }
 
+.run > summary > .steering-label {
+  color: var(--warn);
+  background: color-mix(in oklch, var(--warn) 14%, transparent);
+  border-radius: 20px;
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 650;
+}
+html .tool-item.steering-item > summary {
+  background: color-mix(in oklch, var(--warn) 13%, var(--card));
+  border-inline-start: 2px solid var(--warn);
+}
+html .tool-item.steering-item > summary:hover {
+  background: color-mix(in oklch, var(--warn) 20%, var(--card));
+}
+.tool-item.steering-item .steering-label { color: var(--warn); }
+.steering-body { padding: 0 12px 10px; }
+.steering-body .msg-head .act { opacity: 1; margin-inline-start: auto; }
+.steering-body .pics { margin: 8px 0 0; padding: 0; }
+
 .badge { font-size: 11px; padding: 2px 7px; border-radius: 20px; background: var(--secondary); border: 1px solid var(--line); color: var(--muted-fg); }
 .badge.err { color: var(--danger); border-color: oklch(70.4% .191 22.216 / .4); background: oklch(70.4% .191 22.216 / .1); }
 .badge.hint { color: var(--fg); border-color: var(--line-strong); }
@@ -328,8 +352,10 @@ body.run-active .msg-head .act .cont { display: none; }
 
 /* ------------------------- context usage markers ------------------------- */
 /* Turns covered by the context summary: still readable, no longer sent. */
-.msg.compacted { opacity: .42; }
-.msg.compacted:hover { opacity: .85; }
+.msg.compacted:not(.assistant-joined), .assistant-continuation.compacted,
+.assistant-joined.compacted > :is(.avatar, .msg-body) { opacity: .42; }
+.msg.compacted:not(.assistant-joined):hover, .assistant-continuation.compacted:hover,
+.assistant-joined.compacted:hover > :is(.avatar, .msg-body) { opacity: .85; }
 .ctx-divider { display: flex; align-items: center; gap: 10px; margin: 2px 0 16px; color: var(--fg-faint); font-size: 11.5px; }
 .ctx-divider::before, .ctx-divider::after { content: ''; flex: 1; height: 1px; background: var(--line); }
 .ctx-divider .lbl { white-space: nowrap; }

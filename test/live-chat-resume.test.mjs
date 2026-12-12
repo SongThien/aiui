@@ -89,6 +89,21 @@ const provider = createServer(async (req, res) => {
     return;
   }
   const lastUser = request.messages?.findLast((message) => message.role === 'user');
+  if (lastUser?.content === 'Exercise hosted steering.') {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta) => res.write('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n');
+    if (request.messages.some(({ role, content }) => role === 'tool' && content?.includes('Steer the hosted turn.'))) {
+      send({ content: 'Hosted steering answer.' });
+    } else {
+      send({ reasoning_content: 'Preparing to steer.' });
+      await steeringToolReady;
+      send({ tool_calls: [{ index: 0, id: 'call_steering_canvas', function: {
+        name: 'canvas__create', arguments: '{"content":"# Steering test"}',
+      } }] });
+    }
+    res.end('data: [DONE]\n\n');
+    return;
+  }
   if (lastUser?.content === 'Record the canvas clip.') {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const result = request.messages.find((message) => message.tool_call_id === 'call_canvas_video');
@@ -147,6 +162,7 @@ const { promise: secondPhrase, resolve: releaseSecond } = Promise.withResolvers(
 const { promise: secondWritten, resolve: markSecondWritten } = Promise.withResolvers();
 const { promise: finalPhrase, resolve: releaseFinal } = Promise.withResolvers();
 const { promise: canvasToolReady, resolve: releaseCanvasTool } = Promise.withResolvers();
+const { promise: steeringToolReady, resolve: releaseSteeringTool } = Promise.withResolvers();
 const { promise: renderReady, resolve: releaseRender } = Promise.withResolvers();
 const { promise: compactSummaryReady, resolve: releaseCompactSummary } = Promise.withResolvers();
 const { promise: continuedRoundReady, resolve: releaseContinuedRound } = Promise.withResolvers();
@@ -201,6 +217,19 @@ try {
   const session = await browser.newContext();
   await session.addInitScript(() => localStorage.setItem('aiui.hello', '1'));
   const owner = await session.newPage();
+  await owner.addInitScript(() => {
+    window.completionChimeNotes = 0;
+    const createOscillator = AudioContext.prototype.createOscillator;
+    AudioContext.prototype.createOscillator = function () {
+      const oscillator = createOscillator.call(this);
+      const start = oscillator.start.bind(oscillator);
+      oscillator.start = (time) => {
+        if ([659.25, 880].includes(oscillator.frequency.value)) window.completionChimeNotes++;
+        start(time);
+      };
+      return oscillator;
+    };
+  });
   await owner.goto(origin);
   await owner.locator('#loginForm input[name=username]').fill('admin');
   await owner.locator('#loginForm input[name=password]').fill('live-chat-test-password');
@@ -209,6 +238,34 @@ try {
   const cookies = (await session.cookies(origin)).map(({ name, value }) => name + '=' + value).join('; ');
   await rejectUpgrade({ Origin: 'https://other.example', Cookie: cookies }, 403);
   assert.equal((await session.request.get(origin + '/api/live-chats')).status(), 426);
+  await owner.locator('#input').fill('Exercise hosted steering.');
+  await owner.locator('#btnSend').click();
+  await owner.locator('.run.live summary .tval').getByText('Preparing to steer.', { exact: true }).waitFor({ state: 'attached' });
+  const steeringAccepted = owner.waitForResponse((response) =>
+    response.url().endsWith('/action') && response.request().postDataJSON()?.steer === true && response.ok());
+  await owner.locator('#input').fill('Steer the hosted turn.');
+  await owner.locator('#input').press('Enter');
+  await steeringAccepted;
+  releaseSteeringTool();
+  await owner.getByText('Hosted steering answer.', { exact: true }).waitFor();
+  await owner.locator('#btnSend').waitFor();
+  assert.equal(await owner.evaluate(() => window.completionChimeNotes), 2, 'only the completed follow-up plays a chime');
+  const joinedReply = owner.locator('.turn > .msg.assistant');
+  assert.equal(await joinedReply.count(), 1);
+  await joinedReply.locator(':scope > .msg-body > .content').getByText('Hosted steering answer.', { exact: true }).waitFor();
+  const steeringChatId = await owner.locator('.thread-inner').getAttribute('data-chat-id');
+  const { value: steeringChat } = await (await session.request.get(origin + '/api/chats/' + steeringChatId)).json();
+  assert.deepEqual(steeringChat.messages.map(({ role }) => role), ['user', 'assistant']);
+  assert.equal(steeringChat.messages[1].serverRunIds.length, 2);
+  assert.equal(steeringChat.messages[1].rounds.at(-2).calls[0].steering.content, 'Steer the hosted turn.');
+  assert.equal(steeringChat.messages[1].rounds.at(-1).text, 'Hosted steering answer.');
+  const interruptedRun = joinedReply.locator(':scope > .msg-body > details.run');
+  await interruptedRun.locator(':scope > summary .steering-label').waitFor();
+  await interruptedRun.locator(':scope > summary').click();
+  await interruptedRun.locator('.steering-item summary').getByText('Steer the hosted turn.', { exact: true }).waitFor();
+  await owner.locator('#newChat').click();
+  console.log('PASS  Hosted steering is silent until the follow-up completes');
+
   const blockLiveSocket = (page) => page.routeWebSocket('**/api/live-chats**', (route) => route.close({ code: 1008 }));
   const waiting = await session.newPage();
   await blockLiveSocket(waiting);
@@ -481,6 +538,7 @@ try {
   releaseSecond();
   releaseFinal();
   releaseCanvasTool();
+  releaseSteeringTool();
   releaseRender();
   releaseCompactSummary();
   releaseContinuedRound();

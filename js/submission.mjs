@@ -20,11 +20,22 @@ export const submissionTool = {
       properties: {
         turn_summary: { type: 'string', default: '', description: handoffDetails },
         answer: { type: 'string', default: '', description: 'The final answer to display to the user. Markdown is supported.' },
+        speech: { type: 'string', description: 'Optional plain-text words to read aloud using the agent’s configured voice. Omit for a silent reply.' },
       },
       required: ['answer'],
     },
   },
 };
+
+export function submissionToolFor(requireSpeech) {
+  if (!requireSpeech) return submissionTool;
+  const spec = submissionTool.function;
+  const { properties, required } = spec.parameters;
+  return { ...submissionTool, function: { ...spec, parameters: {
+    ...spec.parameters, required: [...required, 'speech'],
+    properties: { ...properties, speech: { type: 'string', minLength: 1, description: 'Plain-text words to read aloud using the agent’s configured voice.' } },
+  } } };
+}
 
 export const submissionInstruction = [
   'Finish every turn by calling submit_answer once, on its own. Put the final user-facing response in answer and a self-contained handoff in turn_summary. Normal text does not submit the turn.',
@@ -46,19 +57,20 @@ export function allowSubmission(options) {
   }
 }
 
-export function readSubmission(calls) {
+export function readSubmission(calls, requireSpeech = false) {
   const call = calls.find(({ name }) => name === SUBMIT_ANSWER);
   if (!call) return null;
   try {
-    const { answer, turn_summary: summary = '' } = JSON.parse(call.args);
-    if (typeof answer === 'string' && answer.trim() && typeof summary === 'string') {
-      return { answer, summary: summary.trim() };
+    const { answer, turn_summary: summary = '', speech } = JSON.parse(call.args);
+    const spokenText = typeof speech === 'string' ? speech.trim() : '';
+    if (typeof answer === 'string' && answer.trim() && typeof summary === 'string' && (!requireSpeech || spokenText)) {
+      return { answer, summary: summary.trim(), ...(spokenText ? { speech: spokenText } : {}) };
     }
   } catch { /* the model can correct malformed arguments on the next round */ }
   return null;
 }
 
-export function submissionReminder(id, draft, thinking, field) {
+export function submissionReminder(id, draft, thinking, field, requireSpeech = false) {
   return [
     {
       role: 'assistant', content: draft ? draft.slice(0, 6000) : null,
@@ -67,7 +79,7 @@ export function submissionReminder(id, draft, thinking, field) {
     },
     {
       role: 'tool', tool_call_id: id,
-      content: `The turn ended without a valid submit_answer. Submit now using that tool only with a non-empty answer and a self-contained turn_summary. ${handoffDetails}`,
+      content: `The turn ended without a valid submit_answer. Submit now using that tool only with a non-empty answer and a self-contained turn_summary. ${requireSpeech ? 'Include non-empty plain text in speech. ' : ''}${handoffDetails}`,
     },
   ];
 }

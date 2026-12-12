@@ -103,12 +103,12 @@ function files(root) {
 }
 
 
-function createWorkspace(dataDir) {
-  const local = process.env.AIUI_LEGACY_LOCAL === '1';
+function createWorkspace(dataDir, account) {
+  const local = !account && process.env.AIUI_LEGACY_LOCAL === '1';
   const store = files(path.join(dataDir, 'workspace'));
-  const configuredPassword = process.env.AIUI_PASSWORD;
+  const configuredPassword = account?.password ?? process.env.AIUI_PASSWORD;
   const password = configuredPassword || (!local && token());
-  const username = process.env.AIUI_USERNAME || 'admin';
+  const username = account?.username || process.env.AIUI_USERNAME || 'admin';
   const attempts = new Map();
   const sessionMs = 48 * 60 * 60 * 1000;
   const sessions = new Map((local ? [] : store.ids('sessions')).map((id) => [id, store.get('sessions', id)]).filter(([, record]) => record));
@@ -168,12 +168,25 @@ function createWorkspace(dataDir) {
     res.setHeader('Set-Cookie', cookie(id, sessionMs / 1000, secure));
   }
 
-  async function auth(req, res, action, read, send) {
+  function checkPassword(value) {
+    return typeof value === 'string' && value.length <= 4096 && same(value, password);
+  }
+
+  function signIn(req, res) {
+    const id = token();
+    renew(req, res, id, sessionKey(id));
+  }
+
+  function signOut(req) {
+    revoke(session(req).key);
+  }
+
+  async function auth(req, res, action, read, send, alternate) {
     if (action === 'session' && req.method === 'GET') {
       if (local) return send(res, 200, { authenticated: true, local });
       const current = session(req);
       if (current.valid) renew(req, res, current.id, current.key);
-      return send(res, 200, { authenticated: current.valid, local });
+      return send(res, 200, { authenticated: current.valid, local, ...(account && current.valid ? { guest: true } : {}) });
     }
     requireSameOrigin(req);
     if (req.method !== 'POST') throw fail(405, 'Method not allowed');
@@ -195,17 +208,18 @@ function createWorkspace(dataDir) {
     const attempt = attempts.get(ip);
     if (attempt?.until > now && attempt.count >= 12) throw fail(429, 'Too many login attempts. Try again in a minute.');
     const body = await read(req, 8 * 1024);
-    const userOK = typeof body.username === 'string' && body.username.length <= 256 && same(body.username, username);
-    const passOK = typeof body.password === 'string' && body.password.length <= 4096 && same(body.password, password);
-    if (!userOK || !passOK) {
+    const useAlternate = alternate && body?.username === alternate.username;
+    const target = useAlternate ? alternate : { username, checkPassword, signIn };
+    if (typeof body?.username !== 'string' || body.username.length > 256
+      || !same(body.username, target.username) || !target.checkPassword(body.password)) {
       attempts.set(ip, { count: (attempt?.until > now ? attempt.count : 0) + 1, until: attempt?.until > now ? attempt.until : now + 60000 });
       throw fail(401, 'Invalid username or password');
     }
     attempts.delete(ip);
-    revoke(session(req).key);
-    const id = token();
-    renew(req, res, id, sessionKey(id));
-    return send(res, 200, { ok: true });
+    signOut(req);
+    alternate?.signOut(req);
+    target.signIn(req, res);
+    return send(res, 200, { ok: true, ...(useAlternate || account ? { guest: true } : {}) });
   }
 
   function record(group, id) {
@@ -253,7 +267,7 @@ function createWorkspace(dataDir) {
   }, 60000);
   sweep.unref();
 
-  return { local, username, generatedPassword: !local && !configuredPassword ? password : '', store, record, changed, checkHead, chatDelta, chatIndex, auth, authenticated, requireSameOrigin };
+  return { local, username, generatedPassword: !local && !configuredPassword ? password : '', store, record, changed, checkHead, chatDelta, chatIndex, auth, authenticated, requireSameOrigin, checkPassword, signIn, signOut };
 }
 
 module.exports = { createWorkspace, fail, validId, token };

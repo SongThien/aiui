@@ -15,7 +15,9 @@ import { mediaPutAll, mediaRef } from './media.js';
 import { providerFetch } from './provider-delta.js';
 import { flushServerChats, hasToolApproval, refreshAgentSettings, saveToolApproval } from './state.js';
 import { api, serverMode } from './server-api.js';
-import { allowSubmission, internalCall, internalPrefix, readSubmission, submissionReminder, submissionTool } from './submission.mjs';
+import { requiresSpeech, speechForSubmission } from './tts-config.mjs';
+import { messageSpeech, playSpeech } from './tts.js';
+import { allowSubmission, internalCall, internalPrefix, readSubmission, submissionReminder, submissionToolFor } from './submission.mjs';
 import { askOnce, calibrate, contextFor, ctxStats, isOverflow, prefetchChat, resetContextStats } from './context.js';
 import { readGenerationUsage, sumGenerationUsage } from './generation-stats.mjs';
 import { onSync, post, syncSupported } from './sync.js';
@@ -23,6 +25,7 @@ import { createToolQueue } from './tool-queue.mjs';
 
 const runs = new Map();
 const followUps = new WeakMap();
+const watchingRemoteFollowUps = new WeakSet();
 const rewinding = new Set();
 const noRoundLimit = new WeakMap(); // session override for this chat and its selected agent
 const turnInFlight = (id = chat()?.id) => running(id) || rewinding.has(id) || isRemoteRunning(id);
@@ -193,54 +196,82 @@ function renderFollowUps(c = chat()) {
     const mode = document.createElement('span');
     mode.className = 'follow-up-mode';
     mode.textContent = steering ? 'Steering' : 'Queued';
-    const preview = document.createElement('span');
-    preview.className = 'follow-up-preview';
-    preview.textContent = user.content || user.files.map((f) => f.name || 'Attachment').join(', ');
-    preview.title = preview.textContent;
+    const details = document.createElement('div');
+    details.className = 'follow-up-details';
+    const fileNames = user.files.map((file) => file.name || 'Attachment');
+    if (user.content) {
+      const preview = document.createElement('span');
+      preview.className = 'follow-up-preview';
+      preview.textContent = user.content;
+      preview.title = user.content;
+      details.append(preview);
+    }
+    if (fileNames.length) {
+      const files = document.createElement('div');
+      files.className = 'follow-up-files';
+      for (const name of fileNames) {
+        const file = document.createElement('span');
+        file.className = 'follow-up-file';
+        file.textContent = name;
+        file.title = name;
+        files.append(file);
+      }
+      details.append(files);
+    }
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.className = 'icon-btn';
     cancel.innerHTML = '<i class="ri-close-line" aria-hidden="true"></i>';
-    cancel.setAttribute('aria-label', `Cancel ${steering ? 'steering' : 'queued'} message: ${preview.textContent.slice(0, 80)}`);
+    cancel.setAttribute('aria-label', `Cancel ${steering ? 'steering' : 'queued'} message: ${(user.content || fileNames.join(', ')).slice(0, 80)}`);
     cancel.onclick = () => {
       followUps.set(c, pending.filter((entry) => entry.user !== user));
       renderFollowUps(c);
     };
-    item.append(mode, preview, cancel);
+    item.append(mode, details, cancel);
     list.append(item);
   }
 }
 
 function steeringReady(c) {
-  return followUps.get(c)?.[0]?.steering && !!apiBase(prov(c));
+  const first = followUps.get(c)?.[0];
+  return first?.steering && apiBase(prov(c)) ? first.user.id : null;
 }
 
-function deliverWaiting(c) {
+function deliverWaiting(c, steeringMessageId, assistantId) {
   const pending = followUps.get(c);
   if (!pending?.length || !chats.includes(c)) return;
   if (!apiBase(prov(c))) {
     toast(`Set a provider base URL to send the waiting messages in ${c.title}.`, 'err');
     return;
   }
-  const { user, steering } = pending.shift();
-  if (steering) {
-    user.role = 'tool';
-    user.steering = true;
-  }
+  const { user } = pending.shift();
   if (chat() === c) renderFollowUps(c);
+  const assistant = c.messages.at(-1);
+  if (user.id === steeringMessageId && assistant?.id === assistantId && assistant.role === 'assistant') {
+    return run(c, user, assistant);
+  }
   return deliver(c, user);
+}
+
+function steeringRound({ id, content, files, media, md }) {
+  return { calls: [{
+    id: 'steer_' + id, name: 'user_request', args: '{}', result: content,
+    steering: { id, content, files, media, md },
+  }] };
 }
 
 async function send(mode = 'steering') {
   const active = chat();
   const live = runs.get(active?.id);
-  if (turnInFlight(active?.id) && !live) return;
+  const remoteRunId = !live && serverManagedRun(active?.id);
+  const inFlight = turnInFlight(active?.id);
+  if (inFlight && !live && !remoteRunId) return;
   const text = $('input').value.trim();
   if (text.startsWith('/')) {
     const [name, ...rest] = text.slice(1).split(/\s+/);
     const cmd = COMMANDS[name.toLowerCase()];
     if (cmd) {
-      if (live) { toast('Wait for the current turn to finish before using this command.', 'err'); return; }
+      if (inFlight) { toast('Wait for the current turn to finish before using this command.', 'err'); return; }
       $('input').value = ''; autoGrow();
       await cmd(rest.join(' ').trim());
       return;
@@ -256,17 +287,20 @@ async function send(mode = 'steering') {
   setPending([]);
   $('input').value = ''; autoGrow(); renderAttachments();
   const pending = followUps.get(c) || [];
-  if (live || pending.length) {
-    const steering = !!live && mode !== 'queue';
+  if (inFlight || pending.length) {
+    const steering = inFlight && mode !== 'queue';
     const firstQueued = steering ? pending.findIndex((entry) => !entry.steering) : -1;
     pending.splice(firstQueued < 0 ? pending.length : firstQueued, 0, { user, steering });
     followUps.set(c, pending);
     renderFollowUps(c);
-    if (steering && steeringReady(c)) {
-      live.pause?.abort();
-      if (live.hosted && live.runId) void hostedAction(c.id, live.runId, { steer: true }).catch(() => {});
+    const messageId = steering && steeringReady(c);
+    if (messageId) {
+      live?.pause?.abort();
+      const runId = live?.hosted ? live.runId : remoteRunId;
+      if (runId) void hostedAction(c.id, runId, { steer: true, messageId }).catch(() => {});
     }
-    if (!live) await deliverWaiting(c);
+    if (remoteRunId) void followRemoteTurn(c, remoteRunId);
+    else if (!inFlight) await deliverWaiting(c);
     return;
   }
   await deliver(c, user);
@@ -370,7 +404,7 @@ function serviceHostedInteraction(c, id, waiting) {
   if (previous?.browser && !waiting) return; // the claim hides it from other clients
   previous?.controller.abort();
   if (!waiting || document.hidden || chat() !== c) return;
-  const node = $('thread').querySelector('.msg.assistant[data-mid="' + CSS.escape(waiting.assistantId) + '"]');
+  const node = $('thread').querySelector('[data-mid="' + CSS.escape(waiting.assistantId) + '"]');
   if (!node) return;
   const controller = new AbortController();
   const interaction = { controller, id, key: waiting.key, node, browser: waiting.kind === 'browser-tool' };
@@ -426,7 +460,7 @@ setInterval(async () => {
   }
   const c = chat();
   const id = serverManagedRun(c?.id);
-  if (!id || running(c.id) || document.hidden || checkingHostedInteraction) return;
+  if (!id || running(c.id) || watchingRemoteFollowUps.has(c) || document.hidden || checkingHostedInteraction) return;
   checkingHostedInteraction = true;
   try { serviceHostedInteraction(c, id, (await hostedStatus(c.id, id)).waiting); }
   catch { /* check again after reconnecting */ }
@@ -439,15 +473,44 @@ async function watchHostedTurn(c, id, signal) {
     try {
       const status = await hostedStatus(c.id, id, signal);
       if (status.done) return;
-      if (!steered && steeringReady(c)) {
-        await hostedAction(c.id, id, { steer: true });
+      const messageId = steeringReady(c);
+      if (!steered && messageId) {
+        await hostedAction(c.id, id, { steer: true, messageId });
         steered = true;
       } else serviceHostedInteraction(c, id, status.waiting);
     } catch (error) {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       if (error.status && error.status < 500) throw error;
     }
-    if (!(await sleep(500, signal))) signal.throwIfAborted();
+    if (!(await sleep(500, signal))) signal?.throwIfAborted();
+  }
+}
+
+async function followRemoteTurn(c, runId) {
+  if (watchingRemoteFollowUps.has(c)) return;
+  watchingRemoteFollowUps.add(c);
+  try {
+    let steeringMessageId;
+    let assistantId;
+    do {
+      await watchHostedTurn(c, runId);
+      if (!chats.includes(c)) return;
+      await finishServerTurn(c, runId);
+      const result = c.messages.findLast((message) => message.serverRunIds?.at(-1) === runId);
+      if (!steeringMessageId && result?.steeringMessageId) {
+        steeringMessageId = result.steeringMessageId;
+        assistantId = result.id;
+      }
+      runId = serverManagedRun(c.id);
+    } while (runId && !running(c.id) && followUps.get(c)?.length);
+    if (!turnInFlight(c.id)) {
+      if (chat() === c) renderThread();
+      void deliverWaiting(c, steeringMessageId, assistantId);
+    }
+  } catch (error) {
+    toast(error.message, 'err');
+  } finally {
+    watchingRemoteFollowUps.delete(c);
   }
 }
 
@@ -517,7 +580,17 @@ function browserToolQueue(c, assistant, live, view, rounds, prefs, tools, early,
   });
 }
 
+function autoPlaySubmission(c, message) {
+  if (!message || message.aborted || !chats.includes(c)) return;
+  const round = message.rounds?.at(-1);
+  if (!round?.speech) return;
+  const speech = messageSpeech(settings, message, c.id, round);
+  if (speech) void playSpeech(speech.config, speech.input, { ...speech, automatic: true })
+    .catch((error) => { if (chat() === c) toast(error.message, 'err'); });
+}
+
 async function run(c, user = null, continuedAssistant = null, { rewound = false } = {}) {
+  const steering = !!(user && continuedAssistant);
   // A mirrored run already owns the assistant message for this chat.
   if (running(c.id) || !chats.includes(c)) return;
   if (isRemoteRunning(c.id)) {
@@ -539,9 +612,10 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
   const context = contextFor(c);
   const prefs = snapshotRequestPrefs(c);
   const submit = prefs.compactMode === 'submit' && caps.tools;
+  const requireSpeech = requiresSpeech(prefs);
   const currentTools = () => {
     const tools = caps.tools ? activeTools(c, agentPrefs(settings, c)).filter((tool) => !internalCall(tool.function.name)) : [];
-    if (submit) tools.push(submissionTool);
+    if (submit) tools.push(submissionToolFor(requireSpeech));
     return tools;
   };
   if (!submit && prefs.compactMode === 'submit') toast('This model has no tool calling. Choose a tool-capable model to use Submit answer.', 'warn');
@@ -560,6 +634,8 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
   let maxRounds = prefs.unlimitedTurns || noRoundLimit.get(c) === agentId ? Infinity : toolRoundLimit(prefs.agenticTurns);
   let rounds = 0;
   let capped = false;
+  let steeringMessageId;
+  const interruptForSteering = () => (steeringMessageId = steeringReady(c));
   let rUsage = null, rMs = 0; // per-round token usage + stream time, for the stats lines
   let a = null; // the assistant message of this turn, shared with the other tabs
   let view = null;
@@ -569,8 +645,8 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     runs.set(c.id, live);
     resetContextStats(c);
     setBusy(true, c.id);
-    await sampleDeferredVideoFrames(c, prefs, caps, signal);
-    if (user?.files.length) {
+    await sampleDeferredVideoFrames(c, prefs, caps, signal, steering ? user : null);
+    if (user?.files.length && !(steering && rewound)) {
       const stored = await mediaPutAll(user.files, { chatId: c.id, src: 'user', store: settings.imageStore, maxEdge: Number(settings.imageMaxEdge) || undefined });
       if (serverMode()) {
         user.files = user.files.map((file, index) => {
@@ -585,7 +661,9 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     if (serverMode() && chat() === c) { setStickToBottom(true); renderThread(); }
     signal.throwIfAborted();
     if (continuedAssistant) {
-      a = continuedAssistant;
+      const latest = c.messages.at(-1);
+      if (latest?.id !== continuedAssistant.id) throw new Error('The assistant reply to continue has changed.');
+      a = latest;
       a.content ??= '';
       a.thinking ??= '';
       a.toolCalls ??= a.rounds?.flatMap((round) => round.calls || []) || [];
@@ -600,6 +678,8 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       delete a.capped;
       delete a.awaiting;
       delete a.runError;
+      delete a.steeringMessageId;
+      if (steering) context.appendAssistantRound(a, steeringRound(user));
       dismiss(roundsNotice);
       dismiss('rounds');
     } else {
@@ -610,6 +690,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     // turn's id: editing back to here, or Regenerating, puts it back to this point.
     if (serverMode() && !await flushServerChats(false, c.id)) throw new Error('Save the chat before sending to the provider.');
     if (!continuedAssistant) await canvasSnapshot(a.id, c.id);
+    else if (steering) await canvasSnapshot(user.id, c.id);
     signal.throwIfAborted();
     if (await supportsHostedTurns(signal)) {
       if (caps.tools) await Promise.all([waitForMcp(), refreshAgentSettings()]);
@@ -627,7 +708,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       try {
         const postTurn = () => providerFetch(apiBase(p) + '/chat/completions', body, {
           headers: { ...headers(p), 'x-aiui-run': runId }, signal, provider: p,
-          turn: { approvals, continued: !!continuedAssistant, unlimited: maxRounds === Infinity },
+          turn: { approvals, continued: !!continuedAssistant && !steering, unlimited: maxRounds === Infinity },
         });
         let accepted = false;
         // A dropped response may have accepted the turn. Retry with the same
@@ -648,8 +729,12 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         await watchHostedTurn(c, runId, signal);
         await finishServerTurn(c, runId);
         const result = c.messages.find((message) => message.id === a.id);
+        if (result?.serverRunIds?.at(-1) === runId) {
+          steeringMessageId = result.steeringMessageId;
+          if (!signal.aborted && !steeringMessageId) autoPlaySubmission(c, result);
+        }
         if (result?.runError) notify(result.runError, 'err', { id: turnNotice, title: `Turn failed in ${c.title}` });
-        else if (!result?.aborted && !result?.capped && settings.notifySound) chime();
+        else if (!steeringMessageId && !result?.aborted && !result?.capped && settings.notifySound) chime();
       } finally {
         signal.removeEventListener('abort', stop);
         hostedInteractions.get(c.id)?.controller.abort();
@@ -690,7 +775,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         ...await prepare(tools, recovery ? previousMessages : undefined),
       };
       signal.throwIfAborted();
-      if (a.rounds.length && steeringReady(c)) {
+      if (a.rounds.length && interruptForSteering()) {
         if (recovery) a.rounds.at(-1).think = unsubmittedThinking;
         break;
       }
@@ -792,16 +877,18 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         break;
       }
 
+      let speech;
       if (submit) {
-        const result = readSubmission(toolCalls);
+        const result = readSubmission(toolCalls, requireSpeech);
         const work = toolCalls.filter(({ name }) => !internalCall(name));
         toolCalls = recovery ? [] : work;
         if (!work.length && result) {
           a.content += result.answer;
           a.turnSummary = result.summary;
+          speech = speechForSubmission(prefs, result);
           view.updateSummaryBadge(prefs.compactMode);
           view.stream();
-        } else if (!toolCalls.length && continuedAssistant) {
+        } else if (!toolCalls.length && continuedAssistant && !steering && !requireSpeech) {
           // Continue uses recorded history even when the model responds with plain text.
           a.content += submission.draft;
           view.stream();
@@ -809,7 +896,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
           unsubmittedThinking = a.thinking.slice(thinkStart);
           context.appendAssistantRound(a, { text: '', think: '', field: a.thinkField, calls: [], usage: rUsage, ms: rMs });
           a._liveCalls = [];
-          if (steeringReady(c)) {
+          if (interruptForSteering()) {
             a.rounds.at(-1).think = unsubmittedThinking;
             break;
           }
@@ -821,7 +908,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
           reminders++;
           const reasoning = caps.think && !prefs.dropReasoning ? unsubmittedThinking : '';
           previousMessages = body.messages;
-          extraMessages = submissionReminder('system_' + uid(), submission.draft, reasoning, a.thinkField);
+          extraMessages = submissionReminder('system_' + uid(), submission.draft, reasoning, a.thinkField, requireSpeech);
           view.endSeg();
           view.newSeg();
           rounds--; // finishing the answer does not consume a tool-work slot
@@ -852,7 +939,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         view.newSeg(); // any following answer text continues after the tool cards
         saveChats();
         // Finalize this turn with every tool result before delivering the follow-up.
-        if (steeringReady(c)) break;
+        if (interruptForSteering()) break;
         if (rounds >= maxRounds) {
           // round budget spent but the model still wants tools: ask the user for
           // a fresh budget instead of stopping with the results unanswered
@@ -861,6 +948,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
           else saveChats();
           notify(`Choose “Continue ${maxRounds} more” or “Stop here” in the last message.`, 'wait', { id: roundsNotice, title: `Waiting in ${c.title} — ${maxRounds} tool round${maxRounds === 1 ? '' : 's'} used` });
           live.pause = new AbortController();
+          if (steeringReady(c)) live.pause.abort();
           const ans = prefs.continueButton
             ? await roundsContinuePrompt(view, maxRounds, AbortSignal.any([signal, live.pause.signal]))
             : { more: false };
@@ -868,7 +956,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
           dismiss(roundsNotice);
           delete a.awaiting;
           signal.throwIfAborted();
-          if (steeringReady(c)) break;
+          if (interruptForSteering()) break;
           if (!ans.more) { capped = true; break; }
           if (ans.always) {
             noRoundLimit.set(c, agentId);
@@ -880,7 +968,8 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         }
         continue; // loop again so the model can use the tool output
       }
-      context.appendAssistantRound(a, { text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs });
+      context.appendAssistantRound(a, { text: a.content.slice(start), think: a.thinking.slice(thinkStart), field: a.thinkField, defaultReasoningEffort, calls: [], usage: rUsage, ms: rMs, ...(speech ? { speech } : {}) });
+      if (speech) autoPlaySubmission(c, a);
       a._liveCalls = [];
       report(true);
       dismiss(turnNotice);
@@ -928,7 +1017,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
     if (chats.includes(c)) prefetchChat(c, p).catch(() => {});
     releaseLiveMount(c.id);
     if (chat()?.id === c.id) renderThread();
-    void deliverWaiting(c);
+    void deliverWaiting(c, steeringMessageId, a?.id);
   }
 }
 
@@ -1192,6 +1281,41 @@ function clearRewoundSummary(chat, from) {
   }
 }
 
+function findSteering(c, id) {
+  for (const [messageIndex, assistant] of c.messages.entries()) {
+    const roundIndex = assistant.rounds?.findIndex((round) => round.calls?.[0]?.steering?.id === id) ?? -1;
+    if (roundIndex >= 0) return { assistant, messageIndex, roundIndex, request: assistant.rounds[roundIndex].calls[0].steering };
+  }
+  return null;
+}
+
+async function rewindSteering(c, { assistant, messageIndex, roundIndex, request }, text) {
+  await canvasRewind(request.id, c.id);
+  clearRewoundSummary(c, messageIndex);
+  c.messages = c.messages.slice(0, messageIndex + 1);
+  assistant.rounds = assistant.rounds.slice(0, roundIndex);
+  assistant.toolCalls = assistant.rounds.flatMap((round) => round.calls || []);
+  assistant.content = assistant.rounds.map((round) => round.text || '').join('');
+  assistant.thinking = assistant.rounds.map((round) => round.think || '').join('');
+  assistant.thinkField = assistant.rounds.findLast((round) => round.field)?.field;
+  assistant.usage = assistant.rounds.reduce((usage, round) => sumGenerationUsage(usage, round.usage), null);
+  assistant.ms = assistant.rounds.reduce((ms, round) => ms + (round.ms || 0), 0);
+  for (const key of [
+    'contextStripped', 'contextFold', 'contextResumeFrom', 'contextAnswerOnly', 'earlySummary', 'roundsFrom',
+    'turnSummary', 'hostedContextTrim', 'hostedTrimRounds', 'capped', 'aborted', 'runError', 'steeringMessageId',
+  ]) delete assistant[key];
+  if (text != null && (text || request.files?.length)) {
+    const user = { ...request, content: text };
+    if (apiBase(prov(c))) {
+      void run(c, user, assistant, { rewound: true });
+      return;
+    }
+    contextFor(c).appendAssistantRound(assistant, steeringRound(user));
+    if (chat() === c) openSettings();
+  }
+  saveChats(); renderThread();
+}
+
 async function regenerate(id) {
   const c = chat();
   if (!c || turnInFlight(c.id)) return;
@@ -1219,6 +1343,8 @@ async function deleteUserMessage(id) {
   if (!c || turnInFlight(c.id)) return;
   rewinding.add(c.id);
   try {
+    const steering = findSteering(c, id);
+    if (steering) return await rewindSteering(c, steering);
     const i = c.messages.findIndex((m) => m.id === id);
     if (i < 0) return;
     await canvasRewind(canvasUndoKey(c.messages, i), c.id);
@@ -1238,9 +1364,11 @@ async function editMessage(id, text) {
   if (!c || turnInFlight(c.id)) return;
   rewinding.add(c.id);
   try {
+    const t = (text || '').trim();
+    const steering = findSteering(c, id);
+    if (steering) return await rewindSteering(c, steering, t);
     const i = c.messages.findIndex((m) => m.id === id);
     if (i < 0) return;
-    const t = (text || '').trim();
     if (!t && !c.messages[i].files?.length) {
       await canvasRewind(canvasUndoKey(c.messages, i), c.id);
       clearRewoundSummary(c, i);

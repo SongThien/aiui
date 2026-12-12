@@ -9,7 +9,7 @@ export function canvasToolDefs({ serverRender = false } = {}) {
   return [
     {
       name: 'read',
-      description: 'Read this chat’s canvas document — the very document the user’s canvas pane is showing. With no arguments you get the whole document verbatim; with from/to you get that 1-based inclusive slice of lines, each prefixed with its line number — prefer that on long documents instead of pulling the whole thing.',
+      description: 'Read this chat’s canvas document verbatim. Use from/to for a 1-based inclusive slice of lines, especially on long documents. Use search to locate text by line number.',
       inputSchema: { type: 'object', properties: { from: { type: 'number', description: 'First line to return (1-based; default 1)' }, to: { type: 'number', description: 'Last line to return (inclusive; default: last line)' } } },
     },
     {
@@ -129,8 +129,7 @@ export async function canvasToolsCall(name, args, ctx = {}) {
       if (from > lines.length) return err(`Line ${from} is past the end (${lines.length} lines).`);
       if (!Number.isFinite(to) || to < from) return err(`\`to\` must be a line number >= from (${from}).`);
       const end = Math.min(to, lines.length);
-      const body = lines.slice(from - 1, end).map((l, i) => `${from + i}│${l}`).join('\n');
-      return ok(`Document is ${lines.length} lines / ${cur.length} chars — showing ${from}-${end}:\n${body}`);
+      return ok(lines.slice(from - 1, end).join('\n'));
     }
     case 'search': {
       if (!cur) return ok('(canvas is empty)');
@@ -202,14 +201,28 @@ export async function canvasToolsCall(name, args, ctx = {}) {
         const hint = cur.includes(args.find) ? ` It does appear outside lines ${from}-${end} — widen the range or drop from/to.` : '';
         return err(`Not found in lines ${from}-${end}: ` + JSON.stringify(String(args.find).slice(0, 120)) + hint);
       }
-      const rep = args.replace ?? '';
-      const hits = args.all ? scope.split(args.find).length - 1 : 1;
-      // A function replacement keeps `$&`/`$1` in `replace` literal, so both branches behave alike.
-      const edited = args.all ? scope.split(args.find).join(rep) : scope.replace(args.find, () => rep);
+      const replacement = args.replace ?? '';
+      const matchedNewlines = args.find.split('\n').length - 1;
+      const locations = new Set();
+      let hits = 0;
+      let line = from;
+      let previousEnd = 0;
+      const method = args.all ? 'replaceAll' : 'replace';
+      // The callback uses offsets in the original slice and inserts the replacement literally.
+      const edited = scope[method](args.find, (match, offset) => {
+        line += scope.slice(previousEnd, offset).split('\n').length - 1;
+        const lastLine = line + matchedNewlines;
+        locations.add(line === lastLine ? String(line) : `${line}-${lastLine}`);
+        line = lastLine;
+        previousEnd = offset + match.length;
+        hits++;
+        return replacement;
+      });
       const next = [...lines.slice(0, from - 1), edited, ...lines.slice(end)].join('\n');
       const rec = await canvasDocPut(id, { content: next, revisions: revisions(next, 'edit') });
       canvasApplyDoc(id, rec.content, rec.type);
-      return ok(`Edited ${hits} occurrence${hits === 1 ? '' : 's'} in lines ${from}-${end}. Canvas is now ${next.length} chars (${next.split('\n').length} lines).`);
+      const locationLabel = locations.size === 1 && !matchedNewlines ? 'line' : 'lines';
+      return ok(`Edited ${hits} occurrence${hits === 1 ? '' : 's'} on original ${locationLabel} ${[...locations].join(', ')}. Canvas is now ${next.length} chars (${next.split('\n').length} lines).`);
     }
     case 'clear': {
       const rec = await canvasDocPut(id, { content: '', type: 'html' });

@@ -53,13 +53,13 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     return agentPrefs(normalizeAgentSettings(workspace.store.get('config', 'settings') || {}), chat);
   };
 
-  function checkpoint(run, assistant = run.assistant) {
+  function checkpoint(run, assistant = run.assistant, history) {
     const current = workspace.record('chats', run.chatId);
     const messages = current.value?.messages;
     if (liveChats.active.get(run.chatId) !== run || messages?.at(-1)?.id !== run.assistant.id) throw fail(409, 'The running chat changed');
-    workspace.chatDelta(run.chatId, {
-      head: current.head, delta: { keep: messages.length - 1, messages: [assistant] },
-    });
+    if (history) workspace.checkHead(current, history.head);
+    const { head, ...delta } = history ?? { head: current.head, keep: messages.length - 1, messages: [assistant] };
+    workspace.chatDelta(run.chatId, { head, delta });
   }
 
   function pause(run, data, gate) {
@@ -99,7 +99,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     const run = liveChats.active.get(chatId);
     if (!run?.managed || run.id !== body.id) return { done: true };
     if (body.steer === true) {
-      run.steered = true;
+      run.steered ||= validId(body.messageId) ? body.messageId : true;
       if (!run.waiting?.claim) run.waiting?.finish({});
       return { ok: true };
     }
@@ -177,6 +177,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
   async function generate(run, input) {
     const { toolRoundLimit } = await import('./js/agents.mjs');
     const { internalCall, readSubmission } = await import('./js/submission.mjs');
+    const { speechForSubmission } = await import('./js/tts-config.mjs');
     const { readGenerationUsage } = await import('./js/generation-stats.mjs');
     const { HostedContextManager } = await import('./js/server-context.mjs');
     const { createToolQueue } = await import('./js/tool-queue.mjs');
@@ -184,10 +185,15 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     const { source, request, toolNames } = input;
     const signal = run.controller.signal;
     const assistant = run.assistant;
+    const interruptForSteering = () => {
+      if (!run.steered) return false;
+      if (typeof run.steered === 'string') assistant.steeringMessageId = run.steered;
+      return true;
+    };
     const context = new HostedContextManager({
       run, source, continued: input.continued === true, toolNames, prefsFor, getPrompt, getTools, providerMessages, readPromptJson,
       record: () => workspace.record('chats', run.chatId),
-      checkpoint: (message) => checkpoint(run, message),
+      checkpoint: (message, history) => checkpoint(run, message, history),
       publish: () => liveChats.touch(run),
     });
     const recordRound = (round) => {
@@ -206,18 +212,24 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
       usage: run.usage, ms: (run.roundEnded ?? Date.now()) - run.started,
     });
     try {
-      while (!run.steered || !run.round) {
+      while (true) {
         signal.throwIfAborted();
+        if (run.round && interruptForSteering()) {
+          checkpoint(run);
+          break;
+        }
         run.round = rounds + 1;
         let drops = 0;
         let retryingOverflow = false;
         let tools;
         let queue;
+        let requireSpeech;
         for (;;) {
           liveChats.reset(run);
           const prepared = await context.prepareRequest({ recovery, retryingOverflow });
           const { prompt, messages, stats } = prepared;
           tools = prepared.tools;
+          requireSpeech = prompt.requireSpeech;
           run.context = stats;
           liveChats.touch(run);
           run.defaultReasoningEffort = prompt.defaultReasoningEffort;
@@ -261,15 +273,16 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
           call.args ||= '{}';
         }
         const work = run.submit ? calls.filter(({ name }) => !internalCall(name)) : calls;
-        const submission = run.submit && !work.length && readSubmission(calls);
+        const submission = run.submit && !work.length && readSubmission(calls, requireSpeech);
         inProgress = currentRound([]);
         if (submission) {
           inProgress.text = submission.answer;
+          inProgress.speech = speechForSubmission(run.prefs, submission);
           assistant.turnSummary = submission.summary;
-        } else if (run.submit && !work.length && input.continued) {
+        } else if (run.submit && !work.length && input.continued && !requireSpeech) {
           inProgress.text = run.text;
         } else if (run.submit && (!work.length || recovery)) {
-          if (run.steered || reminders >= 2) {
+          if (interruptForSteering() || reminders >= 2) {
             assistant.aborted = !run.steered || undefined;
             if (run.steered) inProgress.think ||= recoveryThinking;
             recordRound(inProgress);
@@ -294,13 +307,14 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
           await queue.settle();
           signal.throwIfAborted();
         }
+        const interrupted = work.length && interruptForSteering();
         recordRound(inProgress);
         inProgress = null;
-        if (!work.length || run.steered) break;
+        if (!work.length || interrupted) break;
         if (rounds >= limit) {
           const decision = run.prefs.continueButton !== false ? await pause(run, { kind: 'round-limit', limit }) : {};
           if (!decision.more) {
-            if (!run.steered) assistant.capped = limit;
+            if (!interruptForSteering()) assistant.capped = limit;
             checkpoint(run);
             break;
           }
@@ -353,6 +367,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     a.content ||= '';
     a.thinking ||= '';
     delete a.runError;
+    delete a.steeringMessageId;
     const previousIds = Array.isArray(a.serverRunIds) ? a.serverRunIds : [];
     a.serverRunIds = [...previousIds.slice(-31), id];
     try { checkpoint(run); }

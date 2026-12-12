@@ -5,7 +5,9 @@ import { compact, lastHostedPrompt, peek, peekAsync, scaleFactor } from './conte
 import { CPT } from './prompt-estimate.mjs';
 import { inputTokens, outputTokens, sumGenerationUsage } from './generation-stats.mjs';
 import { activeTools, mcpTools } from './mcp.js';
-import { submissionTool } from './submission.mjs';
+import { submissionToolFor } from './submission.mjs';
+import { requiresSpeech } from './tts-config.mjs';
+import { messageSpeech, playSpeech } from './tts.js';
 import { effortLabel } from './sampling-core.mjs';
 import { $, chime, esc, firstLine, fmtTok, md, notify, openLightbox, pretty, toast } from './util.js';
 import { canvas, deleteCanvasTurn, previewCanvasCall } from './canvas.js';
@@ -265,7 +267,7 @@ function showContext(c, selection) {
     onChange: (item) => { if (chat() === item) renderThread(); },
     async findSource(item, id, round) {
       if (chat() !== item) return null;
-      const find = () => $('thread').querySelector('.msg[data-mid="' + CSS.escape(id) + '"]');
+      const find = () => $('thread').querySelector('[data-mid="' + CSS.escape(id) + '"]');
       let target = find();
       if (!target && chatHistoryOffset(item)) {
         while (!item.messages.some((message) => message.id === id) && chatHistoryOffset(item)) {
@@ -278,6 +280,11 @@ function showContext(c, selection) {
       }
       if (!target) return null;
       setStickToBottom(false);
+      if (target.matches('.steering-item')) {
+        target.closest('.run').open = true;
+        target.closest('.tools')?.setAttribute('open', '');
+        target.open = true;
+      }
       if (round != null) {
         const marker = target.querySelector('[data-context-round="' + round + '"]');
         if (marker) {
@@ -312,10 +319,12 @@ function renderThread() {
   const previous = box.firstElementChild;
   // Live updates rebuild the thread, so carry over the open folds for this chat.
   const openRuns = new Map();
+  const openSteering = new Set();
   if (c && previous?.dataset.chatId === c.id) {
-    for (const run of previous.querySelectorAll('.msg.assistant > .msg-body > details.run[open]')) {
+    for (const run of previous.querySelectorAll(':is(.msg.assistant, .assistant-continuation) > .msg-body > details.run[open]')) {
       openRuns.set(run.parentElement.parentElement.dataset.mid, run.classList.contains('live'));
     }
+    for (const card of previous.querySelectorAll('.steering-item[open]')) openSteering.add(card.dataset.mid);
   }
 
   const older = chatHistoryOffset(c) > 0;
@@ -364,17 +373,30 @@ function renderThread() {
   const upto = checkpointIndex(c);
   const dimmed = new Set(upto >= 0 ? c.messages.slice(0, upto + 1).map((m) => m.id) : []);
   const summarized = strippedMessageIds(c);
+  const wholeOf = (m) => (dimmed.has(m.id) && c.summary) || (summarized.has(m.id) && c.strippedSummary?.text) ? 'summary'
+    : dimmed.has(m.id) || summarized.has(m.id) || m.contextStripped ? 'omitted' : null;
   const mode = requestPrefs(c).compactMode;
   let reusedLive = false;
   let turn = null;
+  let steeringOwner = null;
   let lastOmittedTurn = null;
-  for (const m of displayMessages(c)) {
+  const messages = displayMessages(c);
+  const canJoinReply = (m) => m?.role === 'assistant' && !m.canvasEdit && !startsChatTurn(m);
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    const steerings = [];
+    while (m.role === 'assistant' && !m.canvasEdit && messages[i + 1]?.steering) steerings.push(messages[++i]);
+    const cards = steerings.map((item) => steeringItem(item, wholeOf(item), openSteering.has(item.id)));
     // a user message opens a turn; everything after it belongs to that turn
-    if (!turn || startsChatTurn(m)) turn = startTurn(inner);
-    const reuse = liveMount?.msgId === m.id;
-    const whole = (dimmed.has(m.id) && c.summary) || (summarized.has(m.id) && c.strippedSummary?.text) ? 'summary'
-      : dimmed.has(m.id) || summarized.has(m.id) || m.contextStripped ? 'omitted' : null;
-    const el = reuse ? liveMount.node : renderMessage(serverLiveMessage(c.id, m), mode, whole);
+    const startsTurn = startsChatTurn(m);
+    if (!turn || startsTurn) turn = startTurn(inner);
+    const owner = canJoinReply(m) ? steeringOwner : null;
+    const reuse = liveMount?.msgId === m.id && !cards.length;
+    const whole = wholeOf(m);
+    const el = reuse ? liveMount.node : renderMessage(serverLiveMessage(c.id, m), mode, whole, c.id, cards);
+    for (const card of el.querySelectorAll('.steering-item')) {
+      if (openSteering.has(card.dataset.mid)) card.open = true;
+    }
     if (reuse) updateSummaryBadge(el.querySelector('.msg-head'), m, mode, whole);
     if (reuse) reusedLive = true;
     if (openRuns.has(m.id)) {
@@ -382,17 +404,29 @@ function renderThread() {
       // Hosted progress marks the rendered fold live, not the saved message.
       if (run && (!openRuns.get(m.id) || run.classList.contains('live'))) run.open = true;
     }
-    if (dimmed.has(m.id) || summarized.has(m.id)) el.classList.add('compacted');
-    turn.appendChild(el);
-    if (m.contextStripped || summarized.has(m.id)) lastOmittedTurn = turn;
-    if (m.id === c.summaryTo) turn.appendChild(ctxDivider(c));
+    el.classList.toggle('compacted', dimmed.has(m.id) || summarized.has(m.id));
+    if (m.role === 'assistant') {
+      el.classList.toggle('assistant-continuation', !!owner);
+      el.classList.toggle('msg', !owner);
+      el.classList.toggle('assistant', !owner);
+    }
+    if (owner) {
+      owner.classList.add('assistant-joined');
+      owner.appendChild(el);
+    } else turn.appendChild(el);
+    steeringOwner = cards.length ? owner || el : null;
+    if ([m, ...steerings].some((item) => item.contextStripped || summarized.has(item.id))) lastOmittedTurn = turn;
+    if (m.id === c.summaryTo || steerings.some((item) => item.id === c.summaryTo)) {
+      const dividerParent = steeringOwner && canJoinReply(messages[i + 1]) ? steeringOwner : turn;
+      dividerParent.appendChild(ctxDivider(c));
+    }
   }
   // the streamed message is gone (the turn was deleted): stop holding its node
   if (!reusedLive && liveMount) releaseLiveMount(c.id);
   const bar = omittedContextBar(c);
   if (bar) {
     if (lastOmittedTurn) lastOmittedTurn.after(bar);
-    else inner.appendChild(bar);
+    else inner.insertBefore(bar, inner.querySelector(':scope > .turn'));
   }
   box.innerHTML = '';
   box.appendChild(inner);
@@ -409,7 +443,7 @@ function renderLiveProgress(chatId, msgId) {
   const c = chat();
   if (!msgId || c?.id !== chatId || inner?.dataset.chatId !== chatId) return false;
   const saved = c.messages.at(-1);
-  const node = inner.querySelector(`.msg.assistant[data-mid="${CSS.escape(msgId)}"]`);
+  const node = inner.querySelector(`[data-mid="${CSS.escape(msgId)}"]`);
   const body = node?.querySelector(':scope > .msg-body');
   const view = roundViews.get(body);
   if (saved?.id !== msgId || !view) return false;
@@ -460,7 +494,8 @@ async function doCompact(c, btn = null) {
     const p = prov(c);
     const caps = capsOf(p);
     const tools = caps.tools ? [...activeTools(c)] : [];
-    if (caps.tools && requestPrefs(c).compactMode === 'submit') tools.push(submissionTool);
+    const prefs = requestPrefs(c);
+    if (caps.tools && prefs.compactMode === 'submit') tools.push(submissionToolFor(requiresSpeech(prefs)));
     ok = await compact(c, p, { tools, activeTurn: running(c.id), manual: true });
     if (ok && serverMode() && !await flushServerChats(false, c.id)) throw new Error('The compacted context could not be saved.');
     if (ok) {
@@ -693,10 +728,10 @@ function paintTokenHint(c, s) {
   const how = s.exact
     ? 'Based on token counts from the provider.'
     : cal !== 1 ? `Estimate is calibrated ×${cal.toFixed(2)} against real usage.` : '';
-  const usage = s.live ? label ? `for the ${label.toLowerCase()}` : 'for the current prompt and streaming reply' : 'for the next request before trimming';
+  const usage = s.live ? label ? `for the ${label.toLowerCase()}` : 'for the current prompt and streaming reply' : 'for the next request';
   const lastPrompt = s.live ? null : lastHostedPrompt(c);
   const previous = lastPrompt == null ? '' : ` Last prompt sent: ${lastPrompt.toLocaleString()} tokens.`;
-  el.title = `${s.used} tokens ${s.exact ? 'counted exactly' : 'estimated'} ${usage}, ${fmtTok(s.limit)} usable of a ${fmtTok(s.window)} window (max_tokens is held back).${previous} Older attachments, tool output and long answers are trimmed automatically before sending.${how ? ' ' + how : ''}${cache}${live} Click for the full breakdown.`;
+  el.title = `${s.used} tokens ${s.exact ? 'counted exactly' : 'estimated'} ${usage}, ${fmtTok(s.limit)} usable of a ${fmtTok(s.window)} window (max_tokens is held back).${previous}${how ? ' ' + how : ''}${cache}${live} Click for the full breakdown.`;
 }
 
 /* The meter's usage wheel: a 13px ring whose filled arc is the share of the
@@ -743,7 +778,7 @@ function paintCtxPop(c) {
   if (!s.window || s.pending) return false;
   const cal = scaleFactor(c?.id);
   const rows = [
-    [s.hosted ? 'Current prompt' : s.live ? 'Current prompt and reply' : 'Next request before trimming', `${s.used.toLocaleString()} / ${s.window.toLocaleString()} tokens (${s.pct}%)`],
+    [s.hosted ? 'Current prompt' : s.live ? 'Current prompt and reply' : 'Next request', `${s.used.toLocaleString()} / ${s.window.toLocaleString()} tokens (${s.pct}%)`],
     ['Usable', `${fmtTok(s.limit)} — max_tokens held back`],
     ['Messages', `${c.messages.length}${s.stripped ? ` · ${s.stripped} trimmed` : ''}`],
     ['Count', s.exact ? 'provider token count' : cal !== 1 ? `estimate, calibrated ×${cal.toFixed(2)}` : 'estimate'],
@@ -799,7 +834,73 @@ function paintUserBody(el, m) {
   else { el.classList.add('plain'); el.textContent = m.content || ''; }
 }
 
-function renderMessage(m, mode, whole = null) {
+function messageAction(icon, label, title, fn, cls = '') {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = cls;
+  button.title = title;
+  button.innerHTML = `<i class="ri-${icon}" aria-hidden="true"></i><span class="sr-only">${label}</span>`;
+  button.onclick = fn;
+  return button;
+}
+
+const copyMessageAction = (m) => messageAction('file-copy-line', 'Copy', 'Copy text', () => {
+  navigator.clipboard.writeText(m.content || '');
+  toast('Copied.');
+});
+
+function editableMessageActions(m, wrap) {
+  const isMd = () => m.md == null ? !!settings.userMarkdown : m.md;
+  const fmtTitle = () => isMd() ? 'Rendering as markdown — click to show plain text' : 'Render this message as markdown';
+  const fmt = messageAction('markdown-line', 'Format', fmtTitle(), () => {
+    m.md = !isMd();
+    saveChats();
+    const bubble = wrap.querySelector('.content');
+    if (bubble) paintUserBody(bubble, m);
+    fmt.classList.toggle('on', isMd());
+    fmt.title = fmtTitle();
+  });
+  fmt.classList.toggle('on', isMd());
+  const edit = messageAction('pencil-line', 'Edit', 'Edit and re-run from here', () => editUserMessage(m));
+  const remove = messageAction('delete-bin-line', 'Delete', 'Delete this turn and everything after it', () => {
+    if (confirm('Delete this message and everything after it?')) deleteUserMessage(m.id);
+  }, 'del');
+  return [fmt, edit, remove];
+}
+
+function steeringItem(m, whole, open) {
+  const card = document.createElement('details');
+  card.className = 'tool-item steering-item';
+  card.dataset.mid = m.id;
+  card.open = open || !!settings.expandTools;
+
+  const summary = document.createElement('summary');
+  summary.className = 'tool-name';
+  summary.innerHTML = '<code class="steering-label">Steering</code>';
+  const preview = document.createElement('span');
+  preview.className = 'tval';
+  preview.textContent = firstLine(m.content) || (m.files || []).map((file) => file.name).join(', ');
+  summary.appendChild(preview);
+
+  const body = document.createElement('div');
+  body.className = 'steering-body';
+  const actions = document.createElement('div');
+  actions.className = 'msg-head';
+  if (whole) actions.appendChild(contextLink(contextLabels[whole], m.id));
+  const act = document.createElement('span');
+  act.className = 'act';
+  act.append(copyMessageAction(m), ...editableMessageActions(m, card));
+  actions.appendChild(act);
+  const content = document.createElement('div');
+  content.className = 'content';
+  paintUserBody(content, m);
+  body.append(actions, content);
+  if (m.files?.length) body.appendChild(renderFiles(m.files));
+  card.append(summary, body);
+  return card;
+}
+
+function renderMessage(m, mode, whole = null, chatId = chat()?.id, steeringCards = []) {
   const tool = m.role === 'toolmsg' || m.steering;
   const editable = m.role === 'user' || m.steering;
   const wrap = document.createElement('div');  wrap.className = 'msg ' + (tool ? 'tool' : m.role) + (m.canvasEdit ? ' canvas-edit' : '');
@@ -833,45 +934,32 @@ function renderMessage(m, mode, whole = null) {
   }
   if (m.role !== 'toolmsg') {
     const act = document.createElement('span'); act.className = 'act';
-    // icon buttons with the action name as tooltip — the label never fits a slim head
-    const iconBtn = (icon, label, title, fn, cls = '') => {
-      const b = document.createElement('button');
-      b.className = cls;
-      b.title = title;
-      b.innerHTML = `<i class="ri-${icon}"></i><span class="sr-only">${label}</span>`;
-      b.onclick = fn;
-      return b;
-    };
-    act.append(iconBtn('file-copy-line', 'Copy', 'Copy text', () => { navigator.clipboard.writeText(m.content || ''); toast('Copied.'); }));
+    act.append(copyMessageAction(m));
+    if (m.role === 'assistant' && !m.remoteLive && messageSpeech(settings, m, chatId)) {
+      const speak = messageAction('volume-up-line', 'Read aloud', 'Play or stop speech', async () => {
+        const speech = messageSpeech(settings, m, chatId);
+        if (!speech) return;
+        speak.setAttribute('aria-busy', 'true');
+        try { await playSpeech(speech.config, speech.input, speech); }
+        catch (error) { toast(error.message, 'err'); }
+        finally { speak.removeAttribute('aria-busy'); }
+      });
+      act.append(speak);
+    }
     // a canvas edit was not asked of the model, so there is nothing to re-ask
     if (m.canvasEdit) {
-      act.append(iconBtn('delete-bin-line', 'Delete', 'Delete this canvas turn', () => deleteCanvasTurn(m.id), 'del'));
+      act.append(messageAction('delete-bin-line', 'Delete', 'Delete this canvas turn', () => deleteCanvasTurn(m.id), 'del'));
     } else if (editable) {
-      // per-message markdown: the global "user markdown" setting is the default,
-      // this flips just the one bubble (m.md === undefined → follow the setting)
-      const isMd = () => (m.md == null ? !!settings.userMarkdown : m.md);
-      const fmtTitle = () => isMd() ? 'Rendering as markdown — click to show plain text' : 'Render this message as markdown';
-      const fmt = iconBtn('markdown-line', 'Format', fmtTitle(), () => {
-        m.md = !isMd();
-        saveChats();
-        const bubble = wrap.querySelector('.content');
-        if (bubble) paintUserBody(bubble, m);
-        fmt.classList.toggle('on', isMd());
-        fmt.title = fmtTitle();
-      });
-      fmt.classList.toggle('on', isMd());
-      act.append(fmt);
-      act.append(iconBtn('pencil-line', 'Edit', 'Edit and re-run from here', () => editUserMessage(m.id)));
-      act.append(iconBtn('delete-bin-line', 'Delete', 'Delete this turn and everything after it', () => { if (confirm('Delete this message and everything after it?')) deleteUserMessage(m.id); }, 'del'));
+      act.append(...editableMessageActions(m, wrap));
     } else {
-      act.append(iconBtn('refresh-line', 'Regenerate', 'Regenerate', () => regenerate(m.id)));
+      act.append(messageAction('refresh-line', 'Regenerate', 'Regenerate', () => regenerate(m.id)));
       // Continue (what the old /continue command became): no user message is
       // added, the model just carries on from this turn — a cut-off answer, or
       // tool results it never got to answer. Only the newest turn wears it (see
       // isLastAssistant), and CSS hides it while a run is in flight
       // (body.run-active in thread.css).
       if (isLastAssistant(m) && !m.canvasEdit) {
-        act.append(iconBtn('arrow-go-forward-line', 'Continue', 'Continue from here — no new message, the model picks up where it left off (a fresh tool-round budget at the limit)', () => continueChat(), 'cont'));
+        act.append(messageAction('arrow-go-forward-line', 'Continue', 'Continue from here — no new message, the model picks up where it left off (a fresh tool-round budget at the limit)', () => continueChat(), 'cont'));
       }
     }
     head.appendChild(act);
@@ -889,7 +977,7 @@ function renderMessage(m, mode, whole = null) {
   if (m.role === 'toolmsg') {
     body.appendChild(toolItem({ name: m.name, args: '{}', result: m.content, isError: m.isError }, true));
   } else if (m.rounds?.length || m.remoteLive) {
-    paintRounds(body, m, mode, whole);
+    paintRounds(body, m, mode, whole, steeringCards);
     // the tool loop hit its round limit here — the last tool results were never answered
     if (m.capped) body.appendChild(roundsCapNote(m.capped, isLastAssistant(m)));
     else if (m.awaiting) {
@@ -929,10 +1017,11 @@ function renderMessage(m, mode, whole = null) {
     // legacy chats saved without rounds: thinking, one tool block, then the text
     // (also the live-mount path: at mount both are empty, so no fold appears
     // and the plain .content div below is created for streaming into)
-    if (!liveNow(m) && (m.thinking || m.toolCalls?.length)) {
-      body.appendChild(runFold(m, m.toolCalls || [], -1, (inner) => {
+    if (steeringCards.length || (!liveNow(m) && (m.thinking || m.toolCalls?.length))) {
+      const toolCount = (m.toolCalls?.length || 0) + steeringCards.length;
+      body.appendChild(runFold(m, toolCount, (inner) => {
         if (m.thinking) inner.appendChild(thinkingBox(m.thinking));
-        if (m.toolCalls?.length) inner.appendChild(toolsSection(m));
+        if (toolCount) inner.appendChild(toolsSection(m, steeringCards));
       }));
     }
     const content = document.createElement('div');
@@ -944,6 +1033,15 @@ function renderMessage(m, mode, whole = null) {
     body.appendChild(content);
   }
 
+  if (steeringCards.length) {
+    const summary = body.querySelector(':scope > .run > summary');
+    if (summary) {
+      const label = document.createElement('span');
+      label.className = 'steering-label';
+      label.textContent = 'Steering';
+      summary.appendChild(label);
+    }
+  }
   wrap.append(av, body);
   return wrap;
 }
@@ -1031,13 +1129,12 @@ function canvasLineChanges(before, after) {
    rewinds the chat to this turn and re-asks the model with the new text. */
 let closeEditor = null;
 
-function editUserMessage(id) {
+function editUserMessage(m) {
   if (busy) return;
   if (closeEditor) closeEditor();
-  const wrap = document.querySelector(`.msg[data-mid="${id}"]`);
+  const wrap = $('thread').querySelector(`[data-mid="${CSS.escape(m.id)}"]`);
   const content = wrap?.querySelector('.content');
-  const m = chat()?.messages.find((x) => x.id === id);
-  if (!content || !m) return;
+  if (!content) return;
 
   const ta = document.createElement('textarea');
   ta.className = 'msg-edit';
@@ -1046,7 +1143,7 @@ function editUserMessage(id) {
   const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 320) + 'px'; };
   ta.oninput = grow;
 
-  const commit = () => { closeEditor = null; box.remove(); editMessage(id, ta.value); };
+  const commit = () => { closeEditor = null; box.remove(); editMessage(m.id, ta.value); };
   const close = () => { closeEditor = null; box.remove(); content.style.display = ''; };
 
   const save = document.createElement('button'); save.className = 'sm primary'; save.textContent = 'Save & re-run';
@@ -1107,16 +1204,16 @@ function fmtDur(ms) {
    A turn mirrored from another tab is drawn this way while it runs too: `live`
    swaps the history icon for a spinner and the summary becomes "Working… 34s ·
    2 tool calls", with the caller keeping it up to date. */
-function runFold(m, calls, skipTextIdx, fill) {
+function runFold(m, toolCount, fill) {
   const box = document.createElement('details');
   box.className = 'run';
   box.innerHTML = '<summary><span class="ticon"><i></i></span><span class="tlabel"></span></summary><div class="run-inner"></div>';
-  paintRunSummary(box, m, calls);
-  fill?.(box.querySelector('.run-inner'), skipTextIdx);
+  paintRunSummary(box, m, toolCount);
+  fill?.(box.lastElementChild);
   return box;
 }
 
-function paintRunSummary(box, m, calls, paintStats) {
+function paintRunSummary(box, m, toolCount, paintStats) {
   const live = !!m.remoteLive;
   box.classList.toggle('live', live);
   const head = box.firstElementChild;
@@ -1124,11 +1221,17 @@ function paintRunSummary(box, m, calls, paintStats) {
   const iconClass = live ? 'ri-loader-4-line' : 'ri-history-line';
   if (icon.className !== iconClass) icon.className = iconClass;
   const label = head.querySelector('.tlabel');
+  if (m.rounds?.some((round) => round.calls?.some((call) => call.steering)) && !head.querySelector('.steering-label')) {
+    const steering = document.createElement('span');
+    steering.className = 'steering-label';
+    steering.textContent = 'Steering';
+    head.appendChild(steering);
+  }
   if (live && Number.isFinite(m.liveStartedAt)) {
-    mirroredRunClocks.set(box, { label, startedAt: m.liveStartedAt, calls: calls.length, paintStats });
+    mirroredRunClocks.set(box, { label, startedAt: m.liveStartedAt, calls: toolCount, paintStats });
     if (!mirroredRunTimer) mirroredRunTimer = setInterval(tickMirroredRunClocks, 1000);
   } else mirroredRunClocks.delete(box);
-  paintRunLabel(label, live, live && Number.isFinite(m.liveStartedAt) ? Date.now() - m.liveStartedAt : m.ms, calls.length);
+  paintRunLabel(label, live, live && Number.isFinite(m.liveStartedAt) ? Date.now() - m.liveStartedAt : m.ms, toolCount);
 }
 
 function paintRunLabel(label, live, ms, count) {
@@ -1165,15 +1268,16 @@ const liveReplyFrame = (m) => JSON.stringify([
   m.contextFold, m.contextAnswerOnly, m.contextResumeFrom, m.turnSummary, m.earlySummary, m.roundsFrom,
 ]);
 
-function paintRounds(body, m, mode, whole) {
+function paintRounds(body, m, mode, whole, steeringCards = []) {
   const previous = roundViews.get(body);
   const anchor = previous?.anchor || body.lastElementChild; // header or attachments
   const blocks = new Map();
   const folded = [];
   const outside = [];
-  const calls = m.rounds.flatMap((round) => round.calls || []);
-  const finalIdx = m.rounds.findLastIndex((round) => !round.calls?.length && round.text?.trim());
-  const hasWork = calls.length > 0 ||
+  const toolCount = m.rounds.reduce((n, round) => n + (round.calls?.length || 0), steeringCards.length);
+  const lastSteering = m.rounds.findLastIndex((round) => round.calls?.[0]?.steering);
+  const finalIdx = m.rounds.findLastIndex((round, i) => i > lastSteering && !round.calls?.length && round.text?.trim());
+  const hasWork = toolCount > 0 ||
     m.rounds.some((round, i) => round.think?.trim() || (i !== finalIdx && round.text?.trim()));
   const block = (list, key, value, create, update) => {
     const old = previous?.blocks.get(key);
@@ -1219,6 +1323,7 @@ function paintRounds(body, m, mode, whole) {
     const stats = settings.showTurnStats && statsLine(round.usage, round.ms);
     if (stats) block(work, `stats:${i}`, stats, () => make('turn-stats'), (node) => setText(node, stats));
   });
+  folded.push(...steeringCards);
   const liveRound = m.liveRound;
   if (settings.showTurnStats && liveRound) block(outside, `stats:${liveRound.index}`, null, () => make('turn-stats'), () => {});
   const stats = settings.showStats && (m.usage || m.ms || liveRound) && statsLine(m.usage, m.ms);
@@ -1243,9 +1348,9 @@ function paintRounds(body, m, mode, whole) {
     if (!blocks.has(key)) node.remove();
   }
 
-  const run = hasWork || m.remoteLive ? previous?.run || runFold(m, calls) : null;
+  const run = hasWork || m.remoteLive ? previous?.run || runFold(m, toolCount) : null;
   if (run) {
-    if (run === previous?.run || paintLiveStats) paintRunSummary(run, m, calls, paintLiveStats);
+    if (run === previous?.run || paintLiveStats) paintRunSummary(run, m, toolCount, paintLiveStats);
     placeRoundNodes(run.lastElementChild, folded);
     if (m.remoteLive && run.open) followLatestThinking(run);
     outside.unshift(run);
@@ -1275,13 +1380,15 @@ function thinkingBox(text, { effort, live = false } = {}) {
 
 /* One collapsed block per turn; inside it every tool call has its own
    collapsed <details>, so you open one call at a time instead of all of them. */
-function toolsSection(m) {
+function toolsSection(m, steeringCards = []) {
   const box = document.createElement('details');
   box.className = 'tools';
-  const n = m.toolCalls.length;
-  box.open = false;
+  const calls = m.toolCalls || [];
+  const n = calls.length + steeringCards.length;
+  box.open = steeringCards.some((card) => card.open);
   box.innerHTML = `<summary><span class="ticon"><i class="ri-tools-line"></i></span><span class="tlabel">${n} tool ${n === 1 ? 'call' : 'calls'}</span></summary><div class="titems"></div>`;
-  for (const tc of m.toolCalls) box.querySelector('.titems').appendChild(toolItem(tc, false, !liveNow(m)));
+  const items = box.querySelector('.titems');
+  items.append(...calls.map((tc) => toolItem(tc, false, !liveNow(m))), ...steeringCards);
   return box;
 }
 
@@ -1299,6 +1406,7 @@ const kv = (label, text, cls) => {
 };
 
 function toolItem(tc, bare, stopped) {
+  if (tc.steering) return steeringItem(tc.steering);
   const item = document.createElement('details');
   item.className = 'tool-item';
   item.open = !!settings.expandTools;
@@ -1533,11 +1641,12 @@ function renderFiles(files) {
    are appended in the order they happen: text segment → tool cards → new text
    segment → ..., so the bubble reads like the model actually worked. */
 function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
-  const node = renderMessage(m, requestPrefs(chats.find((item) => item.id === chatId)).compactMode);
+  const c = chats.find((item) => item.id === chatId);
+  const node = renderMessage(m, requestPrefs(c).compactMode, null, chatId);
   liveMounts.set(chatId, { msgId: m.id, node });
   if (activeId === chatId) {
     const inner = $('thread').querySelector('.thread-inner');
-    if (inner && !inner.querySelector(`[data-mid="${m.id}"]`)) liveTurn(inner).appendChild(node);
+    if (inner && !c?.messages.at(-2)?.steering && !inner.querySelector(`[data-mid="${m.id}"]`)) liveTurn(inner).appendChild(node);
     else renderThread();
   }
   const body = node.querySelector('.msg-body');
@@ -1550,7 +1659,7 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
   let roundStats = null;
   const finishedStats = [];
 
-  let seg = body.querySelector('.content');   // current text segment
+  let seg = body.querySelector(':scope > .content');   // current text segment
   let segStart = 0;                           // index in m.content where this segment starts
   let typing = true;                          // animate from mount: the request is already in flight
   let segOpen = true;                         // this segment can still receive text

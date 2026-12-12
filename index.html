@@ -257,6 +257,7 @@
           <button data-tab="agent" role="tab"><i class="ri-robot-2-line"></i><span>Agent</span></button>
           <button data-tab="media" role="tab"><i class="ri-movie-2-line"></i><span>Media</span></button>
           <button data-tab="providers" role="tab"><i class="ri-plug-line"></i><span>Providers</span></button>
+          <button id="ttsSettingsTab" data-tab="tts" role="tab"><i class="ri-volume-up-line"></i><span>TTS</span></button>
           <button data-tab="display" role="tab"><i class="ri-eye-line"></i><span>Display</span></button>
           <button data-tab="agentic" role="tab"><i class="ri-robot-2-line"></i><span>Agentic</span></button>
           <button data-tab="io" role="tab"><i class="ri-import-line"></i><span>Import/Export</span></button>
@@ -389,6 +390,20 @@
               <label class="field"><span>Tool rounds per reply</span><input id="agenticTurns" type="number" min="1" max="128" step="1"></label>
               <label class="check"><input id="unlimitedTurns" type="checkbox"> Unlimited tool rounds</label>
             </div>
+            <div id="agentTtsSettings">
+              <h3>Text to speech</h3>
+              <div class="grid2">
+                <label class="field"><span>TTS provider</span><select id="agentTtsProvider"></select></label>
+                <label class="field"><span>Voice</span><select id="agentTtsVoice"></select></label>
+              </div>
+              <label class="check"><input type="checkbox" id="agentTtsEnabled"> Enable text to speech</label>
+              <label class="check"><input type="checkbox" id="agentTtsRequired"> Require speech in every submitted answer</label>
+              <div class="row wrap">
+                <button id="testAgentTts" class="ghost" type="button">Test voice</button>
+                <span id="agentTtsStatus" class="status" role="status"></span>
+              </div>
+              <p class="note">Reads the text the model sends in Submit answer’s speech field.</p>
+            </div>
             <h3>Tools</h3>
             <p class="note">Require approval pauses the reply before each call to that tool.</p>
             <div id="agentToolGroups" class="tool-groups"></div>
@@ -396,6 +411,27 @@
               <button id="openMcpFromTools" class="ghost">Manage MCP servers</button>
               <span class="grow"></span>
               <span id="toolsStatus" class="status"></span>
+            </div>
+          </section>
+
+          <section class="tab-panel hidden" data-panel="tts">
+            <div class="row agent-actions">
+              <label class="field"><span>TTS provider</span><select id="ttsProviderProfile"></select></label>
+              <button id="newTtsProvider" class="ghost" type="button"><i class="ri-add-line" aria-hidden="true"></i> New provider</button>
+              <button id="deleteTtsProvider" class="ghost danger" type="button">Delete provider</button>
+            </div>
+            <label class="field"><span>Name</span><input id="ttsProviderName" maxlength="80" autocomplete="off"></label>
+            <label class="field"><span>Speech endpoint</span><input id="ttsProviderEndpoint" type="url" placeholder="http://127.0.0.1:8000/v1/audio/speech" autocomplete="off"></label>
+            <div class="grid2">
+              <label class="field"><span>Model <em>(optional)</em></span><input id="ttsProviderModel" list="ttsProviderModels" autocomplete="off"></label>
+              <datalist id="ttsProviderModels"></datalist>
+              <label class="field"><span>API key <em>(optional)</em></span><input id="ttsProviderKey" type="password" autocomplete="new-password"></label>
+            </div>
+            <label class="field"><span>Voice IDs <em>(one per line)</em></span><textarea id="ttsProviderVoices" rows="4" spellcheck="false"></textarea></label>
+            <div class="row wrap">
+              <button id="fetchTtsProvider" class="ghost" type="button">Fetch models &amp; voices</button>
+              <button id="saveTtsProvider" class="primary" type="button">Save provider</button>
+              <span id="ttsProviderStatus" class="status" role="status"></span>
             </div>
           </section>
 

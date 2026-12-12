@@ -14,7 +14,7 @@ function providerUrl(provider) {
   } catch { throw fail(400, 'Invalid saved provider URL'); }
 }
 
-async function reminder(recovery) {
+async function reminder(recovery, requireSpeech) {
   if (recovery == null) return [];
   const { id, draft, reasoning, field } = recovery;
   if (!validId(id) || !id.startsWith("system_") || (draft != null && typeof draft !== "string")
@@ -22,7 +22,7 @@ async function reminder(recovery) {
     throw fail(400, 'Invalid prompt reminder');
   }
   const { submissionReminder } = await import('./js/submission.mjs');
-  return submissionReminder(id, draft, reasoning, field);
+  return submissionReminder(id, draft, reasoning, field, requireSpeech);
 }
 
 function applyPasses(core, messages, passes) {
@@ -63,15 +63,25 @@ async function storedPrompt(workspace, providers, source, countTarget) {
   }
   const core = await import('./js/prompt-data.mjs');
   const { agentPrefs, normalizeAgentSettings } = await import('./js/agents.mjs');
+  const { requiresSpeech } = await import('./js/tts-config.mjs');
   const workspacePrefs = workspace.store.get('config', 'settings') || {};
   const prefs = agentPrefs(normalizeAgentSettings(workspacePrefs), chat);
+  const requireSpeech = requiresSpeech(prefs);
   if (typeof delta.sendOriginalVideo === 'boolean') prefs.sendOriginalVideo = delta.sendOriginalVideo;
   const caps = { vision: !!delta.caps?.vision, video: !!delta.caps?.video, think: !!delta.caps?.think, tools: !!delta.caps?.tools };
   let messages;
   let summaryTokens;
   let historyTrimPasses = 0;
   if (delta.kind === 'chat') {
-    messages = core.replayChat(chat, prefs, caps);
+    let startAt = 0;
+    if (delta.fromTurn != null) {
+      const { startsChatTurn } = await import('./js/chat-window.mjs');
+      startAt = chat.messages.findIndex((message) => message.id === delta.fromTurn && startsChatTurn(message));
+      if (startAt < 0) throw fail(400, 'Invalid prompt turn');
+    }
+    messages = core.replayChat(chat, prefs, caps, {
+      startAt, rawTurn: delta.rawTurn === true, omitRollingSummary: delta.omitRollingSummary === true,
+    });
     historyTrimPasses = core.historyTrimPasses(chat);
   } else if (delta.kind === 'title') {
     messages = core.titleMessages(chat, workspacePrefs.titlePrompt);
@@ -84,7 +94,7 @@ async function storedPrompt(workspace, providers, source, countTarget) {
       throw fail(400, 'Invalid stripped summary range');
     }
     summaryTokens = Math.min(core.stripSummaryTokenLimit(maxTokens), core.stripSummaryTokenLimit(prefs.stripSummaryTokens));
-    messages = core.strippedSummaryPrompt(chat, ids, maxChars, summaryTokens);
+    messages = core.strippedSummaryPrompt(chat, ids, maxChars, summaryTokens, false, prefs.compactMode);
   } else if (delta.kind === 'original-context-summary') {
     const { key, maxChars, maxTokens } = delta;
     if (!['checkpoint', 'stripped'].includes(key) || !Number.isInteger(maxChars) || maxChars < 1 || maxChars > 24000) {
@@ -133,10 +143,10 @@ async function storedPrompt(workspace, providers, source, countTarget) {
   const authorization = key ? (/^bearer /i.test(key) ? key : 'Bearer ' + key) : null;
   messages = applyPasses(core, messages, delta.passes);
   if (delta.kind === 'chat') historyTrimPasses = Math.max(historyTrimPasses, core.requestedTrimPasses(delta.passes));
-  if (delta.kind === 'chat' && delta.recovery != null) messages = messages.concat(await reminder(delta.recovery));
+  if (delta.kind === 'chat' && delta.recovery != null) messages = messages.concat(await reminder(delta.recovery, requireSpeech));
   messages = core.limitProviderImages(messages, core.modelImageLimit(provider));
   const defaultReasoningEffort = reasoning.effort ? undefined : reasoning.defaultEffort || undefined;
-  return { target, messages, generation, authorization, configuredTools, defaultReasoningEffort, historyTrimPasses };
+  return { target, messages, generation, authorization, configuredTools, defaultReasoningEffort, historyTrimPasses, requireSpeech };
 }
 
 module.exports = { providerForChat, storedPrompt };

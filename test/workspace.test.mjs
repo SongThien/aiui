@@ -14,13 +14,37 @@ const ffmpeg = process.env.AIUI_FFMPEG || 'ffmpeg';
 const png = execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
   'testsrc=size=1600x900:rate=1', '-frames:v', '1', '-threads', '1', '-c:v', 'png', '-f', 'image2pipe', 'pipe:1']);
 const upstream = [];
+const speechRequests = [];
+let finishSpeech;
+const holdSpeech = new Promise((resolve) => { finishSpeech = resolve; });
 const invoked = [];
+const heldReplies = new Map();
 const mock = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const input = Buffer.concat(chunks).toString();
   const body = input ? JSON.parse(input) : {};
   res.setHeader('content-type', 'application/json');
+  if (req.url === '/v1/models' || req.url === '/v1/voices') {
+    if (req.headers.authorization !== 'Bearer test-tts-key') { res.writeHead(401); res.end(); return; }
+    const data = req.url === '/v1/models' ? [{ id: 'test-model' }] : [{ id: 'test-voice' }, { voice_id: 'other-voice' }];
+    res.end(JSON.stringify({ data }));
+    return;
+  }
+  if (req.url === '/v1/audio/speech') {
+    speechRequests.push({ body, authorization: req.headers.authorization });
+    await holdSpeech;
+    const wav = Buffer.alloc(44 + 3200);
+    wav.write('RIFF', 0); wav.writeUInt32LE(wav.length - 8, 4);
+    wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28);
+    wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+    wav.write('data', 36); wav.writeUInt32LE(3200, 40);
+    res.setHeader('content-type', 'audio/wav');
+    res.end(wav);
+    return;
+  }
   if (req.url === '/mcp') {
     if (body.id == null) { res.writeHead(202); res.end(); return; }
     if (body.method === 'tools/call') invoked.push(body.params.arguments?.label);
@@ -52,6 +76,10 @@ const mock = createServer(async (req, res) => {
         return;
       }
       const toolReplayed = body.messages.some(({ tool_call_id }) => tool_call_id === 'browser-check');
+      if (heldReplies.has(user)) {
+        await new Promise((resolve) => heldReplies.set(user, resolve));
+        heldReplies.delete(user);
+      }
       const agentToolReplayed = body.messages.some(({ tool_call_id }) => tool_call_id === 'agent-tool');
       const approvalAction = typeof user === 'string' ? /^(Approve|Deny|Stop|Update|Allow|Reuse|Isolate|Reload) an agent tool$/.exec(user)?.[1] : undefined;
       const approvalId = `approval-${approvalAction}`;
@@ -79,7 +107,10 @@ const mock = createServer(async (req, res) => {
         })) },
         finish_reason: 'tool_calls',
       } : user === 'Browser submits' && hasReminder ? {
-        delta: { tool_calls: [{ index: 0, id: 'submit-browser', function: { name: 'submit_answer', arguments: '{"answer":"Saved submission","turn_summary":"Saved handoff"}' } }] },
+        delta: { tool_calls: [{ index: 0, id: 'submit-browser', function: { name: 'submit_answer', arguments: '{"answer":"Saved submission","turn_summary":"Saved handoff","speech":"Spoken reply"}' } }] },
+        finish_reason: 'tool_calls',
+      } : user === 'Browser submits' ? {
+        delta: { content: 'Internal draft', tool_calls: [{ index: 0, id: 'missing-speech', function: { name: 'submit_answer', arguments: '{"answer":"Missing speech"}' } }] },
         finish_reason: 'tool_calls',
       } : {
         delta: { content: user === 'Browser tool' ? 'Tool reply' : user === 'Browser submits' ? 'Internal draft' : 'Server reply',
@@ -362,18 +393,68 @@ try {
     await page.locator('#closeSettings').click();
   };
   await selectCompaction('submit');
+  await page.locator('#openSettings').click();
+  await page.locator('#ttsSettingsTab').click();
+  await page.locator('#ttsProviderName').fill('Hosted TTS');
+  await page.locator('#ttsProviderEndpoint').fill(target + '/docs');
+  await page.locator('#ttsProviderKey').fill('test-tts-key');
+  await page.locator('#fetchTtsProvider').click();
+  await page.getByText('1 model found. 2 voices found.', { exact: true }).waitFor();
+  assert.equal(await page.locator('#ttsProviderModel').inputValue(), 'test-model');
+  assert.equal(await page.locator('#ttsProviderVoices').inputValue(), 'test-voice\nother-voice');
+  await page.locator('#saveTtsProvider').click();
+  await page.getByText('Provider saved.', { exact: true }).waitFor();
+  assert.equal(await page.locator('#ttsProviderEndpoint').inputValue(), target + '/v1/audio/speech');
+  await page.locator('#settings [data-tab=agent]').click();
+  await page.locator('#agentTtsProvider').selectOption({ label: 'Hosted TTS' });
+  await page.locator('#agentTtsVoice').selectOption('test-voice');
+  await page.locator('#agentTtsEnabled').check();
+  await page.locator('#agentTtsRequired').check();
+  await page.locator('#saveAllSettings').click();
+  await page.getByText('Settings saved.', { exact: true }).waitFor();
+  await page.locator('#closeSettings').click();
   const beforeSubmit = upstream.length;
+  const savedSpeech = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/media'
+    && response.request().method() === 'POST' && response.request().postDataJSON().src === 'tts');
   await page.locator('#input').fill('Browser submits');
   await page.locator('#input').press('Enter');
   await page.locator('#thread').getByText('Saved submission', { exact: true }).waitFor();
   assert.equal(deltas.at(-1).data.source.delta.recovery, undefined);
   const [firstSubmit, retrySubmit] = upstream.slice(beforeSubmit).filter(({ stream }) => stream);
   assert.ok(firstSubmit.tools.some((tool) => tool.function.name === 'demo__check'));
+  assert.ok(firstSubmit.tools.find((tool) => tool.function.name === 'submit_answer').function.parameters.required.includes('speech'));
   assert.deepEqual(retrySubmit.tools, firstSubmit.tools);
   assert.deepEqual(retrySubmit.messages.slice(0, -2), firstSubmit.messages);
   assert.equal(retrySubmit.messages.at(-2).content, 'Internal draft');
+  assert.match(retrySubmit.messages.at(-1).content, /Include non-empty plain text in speech/);
   assert.equal(await page.locator('#thread').getByText(/Internal draft|system_request|submit_answer/).count(), 0);
   await page.locator('#btnSend').waitFor();
+  await page.getByRole('button', { name: 'Read aloud' }).waitFor({ state: 'attached' });
+  for (let attempt = 0; !speechRequests.length && attempt < 30; attempt++) await delay(100);
+  assert.deepEqual(speechRequests[0], {
+    body: { input: 'Spoken reply', model: 'test-model', voice: 'test-voice', response_format: 'wav' },
+    authorization: 'Bearer test-tts-key',
+  });
+  await page.getByRole('button', { name: 'Read aloud' }).click();
+  finishSpeech();
+  assert.ok((await savedSpeech).ok());
+  assert.equal(speechRequests.length, 1);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.locator('#thread').getByText('Saved submission', { exact: true }).waitFor();
+  await page.evaluate(() => {
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function (...args) {
+      return play.apply(this, args).then(() => { window.speechPlayed = true; });
+    };
+  });
+  await page.getByRole('button', { name: 'Read aloud' }).click();
+  await page.waitForFunction(() => window.speechPlayed);
+  assert.equal(speechRequests.length, 1);
+  await page.locator('#openSettings').click();
+  await page.locator('#settings [data-tab=agent]').click();
+  await page.locator('#agentTtsEnabled').uncheck();
+  await page.locator('#settings [data-tab=general]').click();
+  await page.locator('#closeSettings').click();
 
   await page.locator('#newChat').click();
   await page.locator('#input').fill('Browser compacts');
@@ -412,6 +493,54 @@ try {
   await second.locator('#thread').getByText('Browser second').waitFor();
   await second.waitForFunction(async () => (await (await fetch('/api/canvas/test')).json()).value?.content === '<h1>On server</h1>');
   await selectCompaction('background');
+  const mobile = await browser.newPage({
+    storageState: await second.context().storageState(),
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+  });
+  await mobile.route('https://cdn.jsdelivr.net/**', (route) => route.abort());
+  for (const [original, followUp, mode, role] of [
+    ['Finish before steering', 'Send as a user', 'Steering', 'user'],
+    ['Browser tool', 'Interrupt after the tool', 'Steering', 'tool'],
+    ['Finish before queue', 'Send from the queue', 'Queue', 'user'],
+  ]) {
+    heldReplies.set(original, null);
+    await page.locator('#newChat').click();
+    await page.locator('#input').fill(original);
+    await page.locator('#input').press('Enter');
+    const release = await eventually(async () => heldReplies.get(original));
+    try {
+      const mobileUrl = new URL(page.url());
+      mobileUrl.searchParams.set('case', mode + '-' + role);
+      await mobile.goto(mobileUrl.href, { waitUntil: 'domcontentloaded' });
+      await mobile.locator('#btnStop').waitFor();
+      await mobile.locator('#input').fill(followUp);
+      await mobile.locator('#btnBusySend').waitFor({ timeout: 3000 });
+      assert.equal(await mobile.locator('#btnStop').isVisible(), false);
+      await mobile.locator('#input').clear();
+      await mobile.locator('#btnStop').waitFor();
+      await mobile.locator('#input').fill(followUp);
+      await mobile.locator('#btnBusySend').tap();
+      await mobile.evaluate(async () => (await import('/js/state.js')).refreshComposerSendState());
+      const tapMode = () => mobile.getByRole('menuitem', { name: new RegExp('^' + mode + ' ') }).tap();
+      if (mode === 'Steering') {
+        const [steer] = await Promise.all([
+          mobile.waitForResponse((res) => res.url().endsWith('/action') && res.request().postDataJSON()?.steer === true),
+          tapMode(),
+        ]);
+        assert.deepEqual(await steer.json(), { ok: true });
+      } else await tapMode();
+      await mobile.locator('#followUps').getByText(followUp, { exact: true }).waitFor();
+      await mobile.locator('#btnStop').waitFor();
+    } finally {
+      release();
+    }
+    const next = await eventually(async () => upstream.findLast((request) => request.stream &&
+      request.messages.some(({ content }) => typeof content === 'string' && content.includes(followUp))));
+    assert.equal(next.messages.at(-1).role, role);
+    await mobile.locator(`.msg.${role}`).last().getByText(followUp, { exact: true }).waitFor();
+    await mobile.locator('#btnSend').waitFor();
+  }
+  await mobile.context().close();
   await page.locator('#newChat').click();
   await page.locator('#input').fill('Brand new chat');
   await page.locator('#input').press('Enter');
@@ -460,12 +589,21 @@ try {
   await page.locator('#thread').getByRole('button', { name: 'Load up to 15 earlier turns' }).click();
   await page.locator('#thread').getByText('Long user 1', { exact: true }).waitFor();
   assert.equal(await page.locator('#thread').getByRole('button', { name: 'Load up to 15 earlier turns' }).count(), 0);
-  const compacted = await (await api('chats/long/compact-earlier', 'POST', { head: persisted.head, before: 42, limit: 50, caps: {} })).json();
+  const [oldestRequest, oldestAnswer, ...remainingHistory] = persisted.value.messages;
+  const withHandoff = await (await api('chats/long', 'PATCH', { head: persisted.head, delta: { keep: 0, messages: [
+    oldestRequest, { ...oldestAnswer, prefetched: { 1: 'Saved earlier work.' }, rounds: [
+      { calls: [{ name: 'demo', args: '{}', result: 'Older tool result' }] },
+      { text: oldestAnswer.content, calls: [] },
+    ] }, ...remainingHistory,
+  ] } })).json();
+  const compacted = await (await api('chats/long/compact-earlier', 'POST', { head: withHandoff.head, before: 42 })).json();
   assert.equal(compacted.changed, true);
   const archived = await (await api('chats/long?all=1')).json();
   assert.equal(archived.value.messages.length, 72);
-  assert.equal(archived.value.messages[0].contextStripped, true);
-  assert.equal(archived.value.messages[42].contextStripped, undefined);
+  assert.deepEqual(archived.value.messages[0], oldestRequest);
+  assert.deepEqual(archived.value.messages[1].contextFold, { upto: 1, complete: true });
+  assert.equal(archived.value.messages[1].earlySummary, 'Saved earlier work.');
+  assert.deepEqual(archived.value.messages.slice(42), persisted.value.messages.slice(42));
   const reminderMessage = 'Reminder to stretch and get some water';
   const requestsBeforeReminder = upstream.length;
   const reminderResult = await page.evaluate(async (message) => {
@@ -845,6 +983,7 @@ try {
     server.kill();
     await once(server, 'exit');
   }
+  finishSpeech();
   mock.close();
   rmSync(temp, { recursive: true, force: true });
 }

@@ -178,7 +178,9 @@ export function createChatSync(onDrop) {
       throw new Error('The chat was deleted on the server.');
     }
     if (fresh.head === previous?.head) return;
-    if (previous?.offset !== fresh.offset || !merge(previous?.value, chat, fresh.value)) throw new Error("Chat changed in another session. The prompt could not be rebuilt.");
+    // A continued reply mutates the working message without changing its id.
+    // Keep the saved base independent so the next push detects that edit.
+    if (previous?.offset !== fresh.offset || !merge(previous?.value, chat, copy(fresh.value))) throw new Error("Chat changed in another session. The prompt could not be rebuilt.");
     snapshots.set(chat.id, fresh);
   });
 
@@ -195,12 +197,11 @@ export function createChatSync(onDrop) {
     return older.length > 0;
   });
 
-  const compactEarlier = (chat, limit, caps) => serial(async () => {
+  const compactEarlier = (chat) => serial(async () => {
     const previous = snapshots.get(chat.id);
     if (!previous?.offset) return false;
     const result = await api('chats/' + encodeURIComponent(chat.id) + '/compact-earlier', 'POST', {
-      head: previous.head, before: previous.offset, limit,
-      caps: { vision: caps.vision, video: caps.video, tools: caps.tools, think: caps.think },
+      head: previous.head, before: previous.offset,
     });
     snapshots.set(chat.id, { ...previous, head: result.head });
     return result.changed;

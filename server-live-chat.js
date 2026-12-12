@@ -5,12 +5,12 @@ const { StringDecoder } = require('node:string_decoder');
 function liveChat(workspace, onChange) {
   const active = new Map();
 
-  function start(chatId, head, id, { noReasoning, submit, defaultReasoningEffort, managed }) {
+  function start(chatId, head, id, { noReasoning, submit, defaultReasoningEffort, managed, requireSpeech }) {
     const saved = workspace.record('chats', chatId);
     const assistant = saved.value?.messages.at(-1);
     if (saved.head !== head || assistant?.role !== 'assistant') return;
     const run = {
-      chatId, id, assistant, noReasoning, submit, defaultReasoningEffort, managed,
+      chatId, id, assistant, noReasoning, submit, defaultReasoningEffort, managed, requireSpeech,
       started: Date.now(), decoder: new StringDecoder('utf8'), pending: '',
       text: '', think: '', calls: new Map(), version: 0,
     };
@@ -105,6 +105,8 @@ function liveChat(workspace, onChange) {
 
   async function save(run) {
     const { readSubmission } = await import('./js/submission.mjs');
+    const { agentPrefs, normalizeAgentSettings } = await import('./js/agents.mjs');
+    const { speechForSubmission } = await import('./js/tts-config.mjs');
     if ((run.acknowledged && !run.detached) || active.get(run.chatId) !== run) return;
     try {
       const current = workspace.record('chats', run.chatId);
@@ -113,15 +115,18 @@ function liveChat(workspace, onChange) {
       if (base?.id !== run.assistant.id || JSON.stringify(base) !== JSON.stringify(run.assistant)) return;
       const { cur } = snapshot(run);
       const rounds = base.rounds || [];
-      const submission = run.submit && !cur.calls.length && readSubmission([...run.calls.values()]);
+      const submission = run.submit && !cur.calls.length && readSubmission([...run.calls.values()], run.requireSpeech);
       const text = submission ? submission.answer : run.text;
       const ms = run.ended - run.started;
       const aborted = !run.complete || !!cur.calls.length || (run.submit && !submission);
+      const speech = submission && !aborted && speechForSubmission(
+        agentPrefs(normalizeAgentSettings(workspace.store.get('config', 'settings') || {}), current.value), submission,
+      );
       const message = {
         ...base, content: (base.content || '') + text, thinking: (base.thinking || '') + run.think,
         thinkField: run.field || base.thinkField,
         rounds: text || run.think || run.usage
-          ? [...rounds, { ...cur, text, calls: [], usage: run.usage, ms }]
+          ? [...rounds, { ...cur, text, calls: [], usage: run.usage, ms, ...(speech ? { speech } : {}) }]
           : rounds,
         ms: (base.ms || 0) + ms,
         ...(submission ? { turnSummary: submission.summary } : {}),

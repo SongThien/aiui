@@ -1,18 +1,8 @@
-/* Context manager — entry points. What a request costs, and what to do about it.
-
-   The window itself comes from state.js (provider metadata → llama.cpp /props →
-   name heuristics → manual override). At the threshold, older completed turns
-               use cached notes or answer-only replay;
-               aborted turns and oversized active tool turns are summarized;
-               old pairs are omitted oldest-first if more room is needed.
-               Stored messages remain visible in chat. (context-compact.js)
-
-   If the compacted request still exceeds the hard limit, old tool output and
-   long answers can be shortened in the request. */
+/* Measure each outgoing request. Only compaction changes the retained history. */
 
 import { capsOf, chatHistoryOffset, prov, requestPrefs, running, serverManagedRun, serverRoundContext } from './state.js';
 import { CPT, anchoredEstimate, armTokens, estimate, primeTokens, reqCacheOf, reqKey, requestTokens } from './context-tokens.js';
-import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput } from './context-history.js';
+import { buildMessages } from './context-history.js';
 import { budget, compact as compactHistory, compactionInFlight } from './context-compact.js';
 import { estimateSavedPrompt, useStoredPrompt } from './prompt-source.js';
 import { inputTokens } from './generation-stats.mjs';
@@ -93,6 +83,9 @@ class ContextManager {
   }
 
   appendAssistantRound(assistant, round) {
+    if (assistant.hostedContextTrim > 0 && assistant.hostedTrimRounds == null) {
+      assistant.hostedTrimRounds = assistant.rounds.length;
+    }
     assistant.rounds.push(round);
     if (round.calls.length) assistant.toolCalls = [...assistant.toolCalls, ...round.calls];
   }
@@ -102,7 +95,8 @@ class ContextManager {
   }
 
   recoverOverflow({ p, tools, signal }) {
-    return this.compact(p, { force: true, tools, activeTurn: true, signal });
+    if (!requestPrefs(this.chat).autoCompact) return false;
+    return this.compact(p, { required: true, force: true, tools, activeTurn: true, signal });
   }
 
   // Prepare one request after the latest user message or completed tool batch.
@@ -124,18 +118,13 @@ class ContextManager {
       reasoning: draft.reasoning_content ?? draft.reasoning, field: draft.reasoning_content ? 'reasoning_content' : 'reasoning',
     } : undefined;
     const prior = this.#preparedPrompts.get(previous);
-    let { base = buildMessages(c, p), passes = [], stripped = 0 } = prior || {};
-    const withReminder = () => useStoredPrompt(base.concat(extraMessages), c, p, { kind: 'chat', passes, recovery });
+    let { base = buildMessages(c, p) } = prior || {};
+    const withReminder = () => useStoredPrompt(base.concat(extraMessages), c, p, { kind: 'chat', recovery });
     const rebuildPrompt = () => {
       base = buildMessages(c, p);
-      passes = [];
       return withReminder();
     };
     let msgs = withReminder();
-    const cap = (kind, n) => {
-      passes.push([kind, n]);
-      stripped += (kind === 'tools' ? capToolOutput : capAnswers)(base, n);
-    };
     await primeTokens(msgs, tools, p);
     // what this request really costs: the provider's own count when it has one
     // (exact — see requestTokens), the calibrated estimate otherwise
@@ -162,7 +151,6 @@ class ContextManager {
     const prefs = requestPrefs(c);
     if (b.window && (!prior || used > b.limit || (prefs.autoCompact && used >= b.threshold))) {
       if (prior) {
-        stripped = 0;
         msgs = rebuildPrompt();
         used = await measure();
       }
@@ -176,24 +164,12 @@ class ContextManager {
           compacted = true;
           await rebuild();
         }
-        // still over the hard limit once measured, run one more compaction pass
-        if (used > b.limit && await this.compact(p, { ...opts, force: true })) {
-          compacted = true;
-          await rebuild();
-        }
-      }
-      for (const [kind, limits] of [['tools', TOOL_CAPS], ['answers', ANSWER_CAPS]]) {
-        for (const n of limits) {
-          if (used <= b.limit) break;
-          cap(kind, n);
-          used = await measure();
-        }
       }
       // nothing left to compact (or auto-compact off) and still over the limit:
       // say so instead of sending a request the server is guaranteed to refuse.
       if (used > b.limit) {
         const over = used - b.limit;
-        throw new Error(`Context window exceeded: request needs ${used} tokens but only ${b.limit} fit (${over} over). Trim or clear older files and messages, compact manually, or lower the tool/answer caps in Settings.`);
+        throw new Error(`Context window exceeded: request needs ${used} tokens but only ${b.limit} fit (${over} over). Trim or clear older files and messages, compact manually, or shorten the current request.`);
       }
     }
 
@@ -203,9 +179,9 @@ class ContextManager {
       id: assistant.id, text: assistant.content?.length || 0,
       thinking: assistant.thinking?.length || 0, rounds: assistant.rounds?.length || 0,
     } : null;
-    last = { used, exact, rawEstimate, window: b.window, limit: b.limit, pct: b.window ? Math.min(100, Math.round((used / b.window) * 100)) : 0, stripped, compacted, cache: cacheStats(c.id, msgs), liveStart };
+    last = { used, exact, rawEstimate, window: b.window, limit: b.limit, pct: b.window ? Math.min(100, Math.round((used / b.window) * 100)) : 0, stripped: 0, compacted, cache: cacheStats(c.id, msgs), liveStart };
     statsByChat.set(c, last);
-    this.#preparedPrompts.set(msgs, { base, passes, stripped });
+    this.#preparedPrompts.set(msgs, { base });
     return { messages: msgs, tools };
   }
 }
