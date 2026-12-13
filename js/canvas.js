@@ -309,7 +309,11 @@ function preserveCanvasWebGL() {
    rebuild after an injected render, so the model and the user see one document. */
 async function canvasRenderDocument(render, extraHead = '') {
   const type = render.type || 'html';
-  const source = ['html', 'svg', 'auto'].includes(type) ? render.content : await typedDocument(render.content, type);
+  // Injected captures and previews use this document directly. Inline media
+  // in the source before adding the injection, leaving canvasVars untouched.
+  const source = ['html', 'svg', 'auto'].includes(type)
+    ? await resolveMediaRefs(render.content)
+    : await typedDocument(render.content, type);
   return canvasDocument(source, canvasInjection(render.inject) + extraHead);
 }
 
@@ -981,7 +985,7 @@ async function captureCanvasVideo(render, sid, signal, detached) {
       frame.tabIndex = -1;
       frame.style.cssText = 'position:fixed;left:0;top:0;width:' + width + 'px;height:' + height + 'px;border:0;opacity:.001;pointer-events:none';
       const boot = '<script>(' + videoReadyBootstrap.toString() + ')();<\/script>';
-      const page = await resolveMediaRefs(await canvasRenderDocument(render, boot));
+      const page = await canvasRenderDocument(render, boot);
       await loadVideoFrame(frame, page, render.inject?.scriptTiming === 'after_load', signal);
     }
     if (captureAfterMs) await waitForCapture(captureAfterMs, signal);

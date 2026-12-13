@@ -88,6 +88,36 @@ try {
   assert.match(injection.after.log, /startup vars: "room"[\s\S]*after state: "complete"[\s\S]*Clicked Từ trên/);
   assert.match(injection.failure, /after_load script failed: test failure/);
   console.log('Default injection runs before startup, and after_load awaits the click before capture.');
+  const dataUrl = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 7;
+    canvas.height = 5;
+    return canvas.toDataURL();
+  });
+  await page.route('**/api/media/test-image/**', route => route.fulfill({
+    json: { id: 'test-image', kind: 'image', dataUrl },
+  }));
+  const logs = await page.evaluate(async () => {
+    const { useServer } = await import('/js/server-api.js');
+    const { captureCanvasRender } = await import('/js/canvas.js');
+    useServer();
+    const content = `<script>
+      const img = new Image();
+      img.onload = () => console.log('loaded', img.width, img.height);
+      img.onerror = () => console.error('broken');
+      img.src = 'aiui-media://test-image';
+    </script>`;
+    const logs = [];
+    for (const inject of [null, { vars: '{"step":0}' }, { script: 'window.foo=42' },
+      { script: 'window.foo=42', scriptTiming: 'after_load' }]) {
+      const shot = await captureCanvasRender({ content, inject, width: 80, height: 80, captureAfterMs: 100 },
+        'test', undefined, { detached: true });
+      logs.push(shot.log);
+    }
+    return logs;
+  });
+  for (const log of logs) assert.match(log, /loaded 7 5/, JSON.stringify(logs));
+  console.log('Stored images load with plain, vars, before_load and after_load captures.');
 } finally {
   await browser?.close(); server.kill(); rmSync(dir, { recursive: true, force: true });
 }

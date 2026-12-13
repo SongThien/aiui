@@ -251,7 +251,11 @@ try {
       aborted: true, roundsFrom: 0, ts: 1,
     });
     const abortedCalls = [];
-    window.fetch = (...args) => { const u = String(args[0]); if (u.includes('/chat/completions') && !u.includes('input_tokens')) abortedCalls.push(u); return realFetch(...args); };
+    window.fetch = (...args) => {
+      const u = String(args[0]);
+      if (u.includes('/chat/completions') && !u.includes('input_tokens')) abortedCalls.push(JSON.parse(args[1].body).messages[0].content);
+      return realFetch(...args);
+    };
     const abortedPrefetch = ctx.prefetchChat(aborted, p);
     const abortedCompact = ctx.compact(aborted, p, { force: true });
     const [abortedPrefetched, abortedOk] = await Promise.all([abortedPrefetch, abortedCompact]);
@@ -263,7 +267,8 @@ try {
       && abortedAssistant.roundsFrom === abortedAssistant.rounds.length
       && abortedReplay.includes('aborted-u') && abortedReplay.includes('[SummaryTool]')
       && !abortedReplay.includes('abR1') && !abortedReplay.includes('abR2')
-      && !abortedReplayMessages.some((m) => m.role === 'tool') && abortedPrefetched && abortedCalls.length === 1;
+      && !abortedReplayMessages.some((m) => m.role === 'tool') && abortedPrefetched && abortedCalls.length === 2
+      && abortedCalls[0].includes('abR1') && abortedCalls[1].includes('Previous handoff:') && abortedCalls[1].includes('ab-partial');
 
     // An active, oversized turn summarizes its older rounds but keeps the
     // configured freshest round raw so the assistant can continue from it.
@@ -382,6 +387,12 @@ try {
     const imgAfter = await ctx.peekAsync(img, p, []);
     st.settings.compactKeep = 65; // back to the suite's setting
 
+    const longNote = { id: 'long-note', providerId: 'pc', messages: [
+      { id: 'user-note', role: 'user', content: 'test' },
+      { id: 'assistant-note', role: 'assistant', rounds: [toolRound('note', 100)], roundsFrom: 1, earlySummary: 'x'.repeat(10002) },
+    ] };
+    await ctx.compact(longNote, p, { manual: true });
+    if (!longNote.messages[1].earlySummary || longNote.messages[1].earlySummary.length >= 10002) throw new Error('5001 token note was not shortened');
     // The context bar belongs at the boundary after omitted history, not at
     // the end of the latest visible turn.
     const renderChat = st.startChat();

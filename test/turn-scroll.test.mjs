@@ -74,11 +74,11 @@ try {
   await page.addStyleTag({ content: '#thread { scroll-behavior: auto !important; }' });
 
   const send = async (text) => {
-    await page.waitForFunction(() => !document.querySelector('.btnStop:not(.hidden)'), null, { timeout: 30000 });
+    await page.waitForFunction(() => !document.querySelector('#btnStop:not(.hidden)'), null, { timeout: 30000 });
     await page.fill('#input', text);
     await page.click('#btnSend');
     await page.waitForSelector('.msg.assistant .typing', { timeout: 20000 });
-    await page.waitForFunction(() => !document.querySelector('.btnStop:not(.hidden)') && !document.querySelector('.msg.assistant .typing'), null, { timeout: 60000 });
+    await page.waitForFunction(() => !document.querySelector('#btnStop:not(.hidden)') && !document.querySelector('.msg.assistant .typing'), null, { timeout: 60000 });
     await sleep(300); // debounced saveChats + final repaint land
   };
 
@@ -231,7 +231,7 @@ try {
     const s1 = atB(); await wait(300); const s2 = atB(); await wait(900); const s3 = atB();
     return s1 && s2 && s3;
   });
-  await page.waitForFunction(() => !document.querySelector('.btnStop:not(.hidden)'), null, { timeout: 60000 }); // the turn completes
+  await page.waitForFunction(() => !document.querySelector('#btnStop:not(.hidden)'), null, { timeout: 60000 }); // the turn completes
   regenBottom
     ? ok('regenerate keeps the view pinned while the turn rewinds and streams')
     : fail('regenerate let the long chat drift up from the latest message');

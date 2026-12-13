@@ -13,6 +13,47 @@ export function toolRoundLimit(value) {
   return Number.isFinite(limit) ? Math.min(128, Math.max(1, limit)) : 8;
 }
 
+function delegationSettings(agent = {}) {
+  return {
+    description: typeof agent.description === 'string' ? agent.description.trim().slice(0, 300) : '',
+    subAgents: toolNames(agent.subAgents).filter(id => id !== agent.id),
+    delegationEnabled: agent.delegationEnabled === true,
+    maxConcurrentAgents: Math.min(8, toolRoundLimit(agent.maxConcurrentAgents ?? 2)),
+    maxAgentDepth: Math.min(4, toolRoundLimit(agent.maxAgentDepth ?? 1)),
+    delegateProvider: typeof agent.delegateProvider === 'string' ? agent.delegateProvider : '',
+    delegateModel: typeof agent.delegateModel === 'string' ? agent.delegateModel : '',
+    delegateEffort: typeof agent.delegateEffort === 'string' ? agent.delegateEffort : '',
+    delegateTemperature: agent.delegateTemperature !== '' && Number.isFinite(agent.delegateTemperature)
+      ? Math.max(0, Math.min(2, agent.delegateTemperature)) : '',
+  };
+}
+
+export function availableAgents(prefs, ancestors = [], depth = Infinity) {
+  const profile = prefs.agents?.find(a => a.id === prefs.agentId);
+  if (!profile?.delegationEnabled || depth <= 0) return [];
+  return prefs.agents.filter(a => a.id !== profile.id && !ancestors.includes(a.id) && profile.subAgents.includes(a.id));
+}
+
+export const delegationTools = [
+  { type: 'function', serverId: 'agent', serverName: 'agent', mcpName: 'list_available_agents', function: {
+    name: 'list_available_agents',
+    description: 'List the IDs, names and descriptions of agents you may delegate to.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+  } },
+  { type: 'function', serverId: 'agent', serverName: 'agent', mcpName: 'agent', function: {
+    name: 'agent',
+    description: 'Use list_available_agents to find an agent ID. Delegate a self-contained task and wait for its answer. It sees only task and media.',
+    parameters: { type: 'object', additionalProperties: false, required: ['agent', 'task'], properties: {
+      agent: { type: 'string', description: 'Exact ID returned by list_available_agents' },
+      task: { type: 'string', minLength: 1, maxLength: 32000 },
+      media: { type: 'array', maxItems: 16, items: { type: 'string', pattern: '^aiui-media://[a-zA-Z0-9_-]+$' },
+        description: 'Attach stored files by exact aiui-media:// URI only. Never include base64.' },
+    } },
+  } },
+];
+
+export const isDelegationTool = name => delegationTools.some(t => t.function.name === name);
+
 function normalizeAgents(agents, defaultRounds, legacyDisabledTools, ttsProviders) {
   if (!Array.isArray(agents)) return [];
   const ids = new Set();
@@ -38,6 +79,7 @@ function normalizeAgents(agents, defaultRounds, legacyDisabledTools, ttsProvider
     profiles.push({
       id: agent.id,
       name: agent.name.trim(),
+      ...delegationSettings(agent),
       systemPrompt: typeof agent.systemPrompt === 'string' ? agent.systemPrompt : '',
       tools: toolNames(agent.tools).filter((name) => !legacyDisabledTools.includes(name)),
       allTools: agent.allTools === true,
@@ -65,6 +107,7 @@ export function normalizeAgentSettings(prefs) {
     const previous = agents[at];
     const legacy = {
       id: LEGACY_AGENT_ID,
+      ...delegationSettings(previous),
       name: previous?.name || 'Assistant',
       systemPrompt: typeof systemPrompt === 'string' ? systemPrompt : previous?.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
       allTools: disabledTools !== undefined || (previous?.allTools ?? true),

@@ -110,7 +110,8 @@ const mock = createServer(async (req, res) => {
         delta: { tool_calls: [{ index: 0, id: 'submit-browser', function: { name: 'submit_answer', arguments: '{"answer":"Saved submission","turn_summary":"Saved handoff","speech":"Spoken reply"}' } }] },
         finish_reason: 'tool_calls',
       } : user === 'Browser submits' ? {
-        delta: { content: 'Internal draft', tool_calls: [{ index: 0, id: 'missing-speech', function: { name: 'submit_answer', arguments: '{"answer":"Missing speech"}' } }] },
+        delta: { content: 'Internal draft', reasoning_content: 'Hosted thinking before the submit retry',
+          tool_calls: [{ index: 0, id: 'missing-speech', function: { name: 'submit_answer', arguments: '{"answer":"Missing speech"}' } }] },
         finish_reason: 'tool_calls',
       } : {
         delta: { content: user === 'Browser tool' ? 'Tool reply' : user === 'Browser submits' ? 'Internal draft' : 'Server reply',
@@ -135,7 +136,7 @@ const providersFile = join(temp, 'providers.json');
 writeFileSync(mcpFile, JSON.stringify([{ id: 'demo', name: 'demo', transport: 'http', url: target + '/mcp' }]));
 writeFileSync(providersFile, JSON.stringify({ active: 'p', providers: [
   { id: 'p', preset: 'custom', name: 'Mock', baseUrl: target + '/v1', model: 'mock', apiKey: 'upstream-only-secret',
-    models: [{ id: 'mock', manual: true, tools: true, meta: { supported_reasoning_efforts: ['low', 'medium'], default_reasoning_effort: 'medium' } }] },
+    models: [{ id: 'mock', manual: true, tools: true, think: true, meta: { supported_reasoning_efforts: ['low', 'medium'], default_reasoning_effort: 'medium' } }] },
   { id: 'alt', preset: 'custom', name: 'Alternate', baseUrl: target + '/alt', model: 'alt-default', apiKey: 'alt-key', models: [{ id: 'long-model' }, { id: 'video-model', manual: true, video: true, vision: true }] },
 ] }));
 
@@ -426,6 +427,7 @@ try {
   assert.deepEqual(retrySubmit.tools, firstSubmit.tools);
   assert.deepEqual(retrySubmit.messages.slice(0, -2), firstSubmit.messages);
   assert.equal(retrySubmit.messages.at(-2).content, 'Internal draft');
+  assert.equal(retrySubmit.messages.at(-2).reasoning_content, 'Hosted thinking before the submit retry');
   assert.match(retrySubmit.messages.at(-1).content, /Include non-empty plain text in speech/);
   assert.equal(await page.locator('#thread').getByText(/Internal draft|system_request|submit_answer/).count(), 0);
   await page.locator('#btnSend').waitFor();
@@ -441,6 +443,7 @@ try {
   assert.equal(speechRequests.length, 1);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.locator('#thread').getByText('Saved submission', { exact: true }).waitFor();
+  await page.locator('#thread .thinking .tval').getByText('Hosted thinking before the submit retry', { exact: true }).waitFor({ state: 'attached' });
   await page.evaluate(() => {
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function (...args) {

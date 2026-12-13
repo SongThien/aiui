@@ -17,7 +17,7 @@ function schema(serverName, serverId, tool, builtIn = false) {
   };
 }
 
-async function promptTools(names, servers, discovered, configured = [], { omitUnavailable = false, all = false, requireSpeech = false } = {}) {
+async function promptTools(names, servers, discovered, configured = [], { omitUnavailable = false, all = false, requireSpeech = false, delegate } = {}) {
   if (names == null && !all) return undefined;
   if (!all && (!Array.isArray(names) || names.some((name) => !validId(name)))) throw fail(400, 'Invalid prompt tools');
   const [{ canvasToolDefs }, { alarmToolDefs }, { submissionToolFor }] = await Promise.all([
@@ -34,7 +34,9 @@ async function promptTools(names, servers, discovered, configured = [], { omitUn
   add(canvasToolDefs({ serverRender: true }).map((tool) => schema('canvas', 'canvas', tool, true)));
   add(alarmToolDefs().map((tool) => schema('alarm', 'alarm', tool, true)));
   add([submissionToolFor(requireSpeech)]);
-  if (Array.isArray(configured)) add(configured);
+  const { delegationTools, isDelegationTool } = await import('./js/agents.mjs');
+  if (delegate) add(delegationTools);
+  if (Array.isArray(configured)) add(configured.filter(t => !isDelegationTool(t?.function?.name)));
   if (all) return [...available.values()];
   return names.flatMap((name) => {
     const tool = available.get(name);

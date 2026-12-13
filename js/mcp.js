@@ -1,6 +1,7 @@
 /* MCP tool discovery/invocation and the MCP settings list. */
 import { chat, load, requestPrefs, settings } from './state.js';
 import { headers, send } from './chat.js';
+import { availableAgents, delegationTools } from './agents.mjs';
 import { flattenMcpResult } from './mcp-result.mjs';
 import { $, dismiss, notify, toast } from './util.js';
 import { canvasDocument, captureCanvasRender, typedDocument } from './canvas.js';
@@ -21,10 +22,11 @@ let mcpServers = [];
 const nsName = (server, tool) => (server.name.replace(/[^\w-]/g, '_') + '__' + String(tool.name).replace(/[^\w-]/g, '_')).slice(0, 64);
 
 // the Tools panel can switch individual tools off; disabled ones are never sent
-function activeTools(c = chat(), { disabledTools = [], agentTools } = requestPrefs(c)) {
-  if (agentTools) return mcpTools.filter(({ function: { name } }) => agentTools.includes(name));
-  if (!disabledTools.length) return mcpTools;
-  return mcpTools.filter(({ function: { name } }) => !disabledTools.includes(name));
+function activeTools(c = chat(), prefs = requestPrefs(c)) {
+  const { disabledTools = [], agentTools } = prefs;
+  const tools = mcpTools.filter(({ function: { name } }) => agentTools ? agentTools.includes(name) : !disabledTools.includes(name));
+  if (serverMode() && availableAgents(prefs).length) tools.push(...delegationTools);
+  return tools;
 }
 
 let mcpLoading = Promise.resolve();
@@ -569,11 +571,12 @@ const foreignSvg = (html, width, height) =>
 async function snapshotSvg({ content, doc = '', type = 'html', mime, width = 1024, height = 768, captureAfterMs = 1200, forceRun = false, afterLoad, signal }) {
   // A stored aiui-media:// reference cannot be fetched from here either — the
   // throwaway frame is opaque-origin — so the bytes travel with the document.
-  content = await resolveMediaRefs(content);
+  // A supplied doc is already compiled with its media and replaces content.
+  if (!doc) content = await resolveMediaRefs(content);
   signal?.throwIfAborted();
   // Typed documents (markdown, mermaid, code, xml, plaintext) are turned into the
   // same HTML the preview pane runs — shared with canvas.js so the two never drift.
-  if (type && !['html', 'svg', 'auto'].includes(type)) {
+  if (!doc && type && !['html', 'svg', 'auto'].includes(type)) {
     content = await typedDocument(content, type);
     mime = 'text/html';
   }

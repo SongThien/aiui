@@ -1,0 +1,27 @@
+.agent-inspector {
+  position: fixed; inset: 0 0 0 auto; z-index: 75; width: min(440px, 100vw);
+  display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto;
+  background: var(--card); color: var(--fg); border-left: 1px solid var(--line);
+  box-shadow: -12px 0 42px #0003; font-size: 14px; overflow-wrap: anywhere;
+}
+.agent-inspector :is(header, nav, footer) { display: flex; align-items: center; gap: 8px; padding: 14px 18px; }
+.agent-inspector header { justify-content: space-between; font-size: 16px; }
+.agent-inspector button { color: var(--muted-fg); background: transparent; padding: 7px 12px; border-radius: 8px; cursor: pointer; }
+.agent-inspector button:hover, .agent-inspector button[aria-pressed=true] { background: var(--secondary); color: var(--fg); }
+.agent-inspector header button { font-size: 24px; padding: 0 8px; }
+.agent-inspector nav { padding-top: 0; border-bottom: 1px solid var(--line); }
+.agent-inspector-body { padding: 0 18px 20px; overflow: auto; overscroll-behavior: contain; }
+.agent-inspector :is(small, h4, dt) { display: block; color: var(--muted-fg); font-size: 12px; }
+.agent-inspector h4 { margin: 18px 0 8px; }
+.agent-inspector pre { margin: 8px 0; white-space: pre-wrap; font: inherit; line-height: 1.55; }
+.agent-inspector section { margin-top: 10px; background: var(--bg); border-radius: 10px; padding: 14px; }
+.agent-inspector section pre { font: 12px/1.6 var(--mono); }
+.agent-inspector a { display: block; margin-top: 12px; color: inherit; }
+.agent-inspector img { display: block; max-width: 100%; max-height: 220px; border-radius: 8px; margin-bottom: 8px; }
+.agent-inspector dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px; padding-top: 18px; }
+.agent-inspector dd { text-align: right; font-variant-numeric: tabular-nums; margin: 0; }
+.agent-inspector dl small { grid-column: 1/-1; }
+.agent-inspector footer { justify-content: space-between; border-top: 1px solid var(--line); padding-bottom: max(14px, env(safe-area-inset-bottom)); }
+.agent-inspector .agent-stop { flex: none; border: 1px solid var(--line-strong); color: var(--fg); }
+.agent-inspector .agent-stop:disabled { opacity: .45; cursor: default; }
+.tool-name:has(.inspect-agent) code { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

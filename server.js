@@ -799,8 +799,8 @@ function createApplication(workspace, dataDir, restricted = false) {
   } : null;
   if (restricted) providerStore = { active: guestProvider.id, providers: [guestProvider] };
 
-  async function getPrompt(source, countTarget) {
-    const prompt = await storedPrompt(workspace, providerStore, source, countTarget);
+  async function getPrompt(source, countTarget, delegated) {
+    const prompt = await storedPrompt(workspace, providerStore, source, countTarget, delegated);
     if (restricted) requireGuestProvider(prompt.target);
     return prompt;
   }
@@ -880,9 +880,9 @@ function createApplication(workspace, dataDir, restricted = false) {
   }
 
   const serverTurns = createServerTurns({
-    workspace, liveChats, providerMessages,
+    workspace, liveChats, providerMessages, media, providers: () => providerStore,
     getPrompt,
-    getTools: (names, configured, all, requireSpeech) => promptTools(names, servers, discoveredTools, configured, { omitUnavailable: true, all, requireSpeech }),
+    getTools: (names, configured, all, requireSpeech, delegate) => promptTools(names, servers, discoveredTools, configured, { omitUnavailable: true, all, requireSpeech, delegate }),
     async invoke(spec, call, run, signal) {
       let args;
       try { args = JSON.parse(call.args); }
@@ -894,7 +894,7 @@ function createApplication(workspace, dataDir, restricted = false) {
       }
       const cfg = servers.get(spec.serverId);
       if (!cfg || cfg.enabled === false) return { content: 'Tool ' + call.name + ' is unavailable.', isError: true };
-      const result = await invokeTool(cfg, spec.mcpName, media.expandArgs(args), signal);
+      const result = await invokeTool(cfg, spec.mcpName, media.expandArgs(args, run.delegated?.ids), signal);
       signal.throwIfAborted();
       const stored = await media.toolResult(result, run.chatId, spec.mcpName);
       const { flattenMcpResult, serverToolMedia } = await import('./js/mcp-result.mjs');
@@ -968,6 +968,10 @@ function createApplication(workspace, dataDir, restricted = false) {
       }
     }
     if (group === 'live-chats') {
+      if (id && action === 'agent' && (method === 'GET' || method === 'POST')) {
+        if (method === 'POST' && (await readJson(req)).stop !== true) throw fail(400, 'Expected stop');
+        return send(serverTurns.inspect(id, url.searchParams.get('key'), method === 'POST'));
+      }
       if (id === 'status' && !action && method === 'GET') {
         const watch = url.searchParams.get('watch');
         return send({ watch: validId(watch) ? watch : '', runs: [...liveChats.active.values()].map((run) =>
@@ -1024,7 +1028,7 @@ function createApplication(workspace, dataDir, restricted = false) {
       const prompt = await getPrompt(source, countTarget);
       if (prompt.target.username || prompt.target.password) throw fail(400, 'Provider URL must not contain credentials');
       const proxyPath = '/proxy/' + (prompt.target.protocol === 'http:' ? 'http/' : '') + prompt.target.host + prompt.target.pathname;
-      const tools = await promptTools(toolNames, servers, discoveredTools, prompt.configuredTools, { requireSpeech: prompt.requireSpeech });
+      const tools = await promptTools(toolNames, servers, discoveredTools, prompt.configuredTools, { requireSpeech: prompt.requireSpeech, delegate: prompt.delegate });
       if (estimate === true) {
         const { estimatePrompt } = await import('./js/prompt-estimate.mjs');
         return send({ tokens: estimatePrompt(prompt.messages, tools) });

@@ -296,7 +296,8 @@ function replayRounds(out, rounds, from, upto, vision, keep, nativeVideo, trimBe
 }
 
 function replayRound(out, round, vision, keep) {
-  const reasoning = keep && round.think ? { [round.field || 'reasoning_content']: round.think } : null;
+  // The submission reminder carries retry reasoning separately from chat history.
+  const reasoning = keep && !round.submissionRetry && round.think ? { [round.field || 'reasoning_content']: round.think } : null;
   if (!round.calls?.length) {
     if (!round.text && !reasoning) return;
     const assistant = { role: 'assistant', content: round.text || '', ...reasoning };
@@ -513,7 +514,9 @@ export function strippedSummaryPrompt(chat, ids, maxChars, maxTokens = DEFAULT_S
   const selected = new Set(ids);
   const entries = chat.messages.filter(message => selected.has(message.id));
   const previous = fromOriginal ? '' : chat.strippedSummary?.text || '';
-  const perEntry = Math.max(1, Math.floor((maxChars - previous.length) / Math.max(1, entries.length)));
+  // The running note is separate from the budget for newly covered messages.
+  const perEntry = Math.floor(maxChars / Math.max(1, entries.length));
+  if (perEntry < 32) throw new Error('Too many turns to summarize in one request.');
   const transcript = entries.map(message => {
     const replay = !fromOriginal && message.role === 'assistant' && assistantContext(message, mode);
     const text = replay?.kind === 'summary'

@@ -20,7 +20,7 @@ import { messageSpeech, playSpeech } from './tts.js';
 import { allowSubmission, internalCall, internalPrefix, readSubmission, submissionReminder, submissionToolFor } from './submission.mjs';
 import { askOnce, calibrate, contextFor, ctxStats, isOverflow, prefetchChat, resetContextStats } from './context.js';
 import { compactionInFlight } from './context-compact.js';
-import { retainCompactionAfterRoundCut } from './compaction-policy.mjs';
+import { retainCompactionAfterRoundCut, setTurnSummary } from './compaction-policy.mjs';
 import { hasRoundContent } from './context-inspection.mjs';
 import { readGenerationUsage, sumGenerationUsage } from './generation-stats.mjs';
 import { onSync, post, syncSupported } from './sync.js';
@@ -419,7 +419,8 @@ function serviceHostedInteraction(c, id, waiting) {
     if (waiting.kind === 'approval') {
       const { call, agentId } = waiting;
       const granted = hasToolApproval(c.id, agentId, call.name);
-      const answer = granted ? { approved: true } : await toolApprovalPrompt({ node }, call, signal);
+      const requestedBy = settings.agents.find(a => a.id === agentId)?.name;
+      const answer = granted ? { approved: true } : await toolApprovalPrompt({ node }, { ...call, requestedBy }, signal);
       if (signal.aborted) return;
       if (answer.conversation) conversationGranted = { agentId, name: call.name };
       decision = { approved: answer.approved, conversation: !!conversationGranted };
@@ -625,7 +626,6 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
   let reminders = 0;
   let extraMessages = [];
   let previousMessages;
-  let unsubmittedThinking = '';
   const reasoning = reasoningOf(c);
   const defaultReasoningEffort = reasoning.effort ? undefined : reasoning.defaultEffort || undefined;
   const sampling = samplingOptions(prefs, reasoning, (message) => toast(message, 'err', 6000));
@@ -779,7 +779,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
       };
       signal.throwIfAborted();
       if (a.rounds.length && interruptForSteering()) {
-        if (recovery) a.rounds.at(-1).think = unsubmittedThinking;
+        if (recovery) delete a.rounds.at(-1).submissionRetry;
         break;
       }
       if (settings.showStats || settings.showTurnStats) body.stream_options = { include_usage: true };
@@ -887,7 +887,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
         toolCalls = recovery ? [] : work;
         if (!work.length && result) {
           a.content += result.answer;
-          a.turnSummary = result.summary;
+          setTurnSummary(a, result.summary);
           speech = speechForSubmission(prefs, result);
           view.updateSummaryBadge(prefs.compactMode);
           view.stream();
@@ -896,11 +896,12 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
           a.content += submission.draft;
           view.stream();
         } else if (!toolCalls.length) {
-          unsubmittedThinking = a.thinking.slice(thinkStart);
-          context.appendAssistantRound(a, { text: '', think: '', field: a.thinkField, calls: [], usage: rUsage, ms: rMs });
+          const think = a.thinking.slice(thinkStart);
+          const attempt = { text: '', think, field: a.thinkField, calls: [], usage: rUsage, ms: rMs, submissionRetry: true };
+          context.appendAssistantRound(a, attempt);
           a._liveCalls = [];
           if (interruptForSteering()) {
-            a.rounds.at(-1).think = unsubmittedThinking;
+            delete attempt.submissionRetry;
             break;
           }
           if (reminders >= 2) {
@@ -909,7 +910,7 @@ async function run(c, user = null, continuedAssistant = null, { rewound = false 
             break;
           }
           reminders++;
-          const reasoning = caps.think && !prefs.dropReasoning ? unsubmittedThinking : '';
+          const reasoning = caps.think && !prefs.dropReasoning ? think : '';
           previousMessages = body.messages;
           extraMessages = submissionReminder('system_' + uid(), submission.draft, reasoning, a.thinkField, requireSpeech);
           view.endSeg();

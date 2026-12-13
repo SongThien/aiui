@@ -59,7 +59,7 @@ export async function planEarlierTurnSummary(chat, prefs, limit, measure, { used
   }
   const ids = earlier.flatMap(({ start, fresh, alreadyStripped }) =>
     start < keepFrom || alreadyStripped ? fresh.map(({ id }) => id) : []);
-  return ids.length ? { ids, maxChars, maxTokens } : null;
+  return ids.length ? { ids: ids.slice(0, Math.max(1, Math.floor(maxChars / 128))), maxChars, maxTokens } : null;
 }
 
 export function useSavedToolSummary(message, prefs) {
@@ -125,6 +125,14 @@ export function applyToolCompaction(message, plan, summary) {
     message.contextFold = { upto: plan.upto, complete: plan.kind === 'submitted' };
   }
   delete message.contextResumeFrom;
+  delete message.preContinueSummary;
+}
+
+export function setTurnSummary(message, summary) {
+  if (message.contextResumeFrom != null && !Object.hasOwn(message, 'preContinueSummary')) {
+    message.preContinueSummary = message.turnSummary ?? null;
+  }
+  message.turnSummary = summary;
 }
 
 export function retainCompactionAfterRoundCut(message) {
@@ -134,6 +142,11 @@ export function retainCompactionAfterRoundCut(message) {
   // its final answer. Without a resume boundary, a cut touches that reply.
   const completeRetained = message.contextResumeFrom > 0 && inside(message.contextResumeFrom);
   if (fold && (!inside(fold.upto) || (fold.complete && !completeRetained))) delete message.contextFold;
+  if (completeRetained && Object.hasOwn(message, 'preContinueSummary')) {
+    if (message.preContinueSummary == null) delete message.turnSummary;
+    else message.turnSummary = message.preContinueSummary;
+  }
+  delete message.preContinueSummary;
   if (!completeRetained) {
     delete message.contextResumeFrom;
     delete message.contextAnswerOnly;

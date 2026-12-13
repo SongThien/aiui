@@ -148,7 +148,7 @@ const provider = createServer(async (req, res) => {
   generations++;
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const send = (delta) => res.write('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n');
-  send({ reasoning_content: 'Checking the answer.' });
+  send({ reasoning_content: 'Checking the answer.\n' + 'Reviewing the evidence.\n'.repeat(80) });
   send({ content: 'First phrase. ' });
   await secondPhrase;
   send({ content: 'Second phrase. ' });
@@ -375,15 +375,51 @@ try {
   await reopened.locator('#thread').evaluate((thread) => thread.scrollTo({ top: 0, behavior: 'instant' }));
   await reopened.locator('#scrollDown').click();
   await atBottom();
+
+  const reader = await session.newPage();
+  await reader.goto(chatUrl);
+  await reader.bringToFront();
+  await reader.addStyleTag({ content: '.run-inner { min-height: 160vh; } .turn > .msg.user .content { min-height: 110vh; }' });
+  await reader.locator('#thread .run.live > summary').click();
+  const readerThinking = reader.locator('#thread .thinking > pre');
+  await readerThinking.waitFor();
+  const readingPosition = (page) => page.evaluate(() => {
+    const thread = document.getElementById('thread');
+    const thinking = thread.querySelector('.thinking > pre');
+    return { offset: thinking.getBoundingClientRect().top - thread.getBoundingClientRect().top, top: thinking.scrollTop };
+  });
+  await readerThinking.evaluate((pre) => {
+    const thread = document.getElementById('thread');
+    pre.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -60 }));
+    pre.scrollTop = 85;
+    thread.scrollTo({ top: thread.scrollTop + pre.getBoundingClientRect().top - thread.getBoundingClientRect().top - 40, behavior: 'instant' });
+  });
+  await reader.waitForFunction(() => !document.getElementById('thread').classList.contains('follow-latest'));
+  const beforeFinal = await readingPosition(reader);
+  assert.equal(beforeFinal.top, 85, 'the reader is partway through the Thinking block');
+  await reopened.bringToFront();
   releaseFinal();
   await reopened.getByText('First phrase. Second phrase. Final phrase.').waitFor();
   await reopened.waitForFunction(() => !document.querySelector('#btnSend').disabled);
   await dots.waitFor({ state: 'detached' });
   const completedContext = await reopened.locator('#tokenHint').getAttribute('title');
-  assert.match(completedContext, /^\d+ tokens estimated for the next request before trimming/);
+  assert.match(completedContext, /^\d+ tokens estimated for the next request(?: before trimming)?,/);
   assert.match(completedContext, /Last prompt sent: 321 tokens/);
   console.log('PASS  Hosted round context matches across tabs and follows provider usage after reconnect');
-  assert.equal(await isOpen(), false, 'finishing closes the live run fold');
+  assert.equal(await isOpen(), false, 'finishing folds the work when following the bottom');
+  assert.equal(await reasoning.evaluate((box) => box.open), false, 'the finished reasoning is collapsed');
+  await atBottom();
+  const finalReply = reopened.getByText('First phrase. Second phrase. Final phrase.');
+  // Stand in for a final answer whose media settles after the streaming DOM is gone.
+  await finalReply.evaluate((answer) => { answer.style.minHeight = '120vh'; });
+  await atBottom();
+  await reader.bringToFront();
+  await reader.getByText('First phrase. Second phrase. Final phrase.').waitFor();
+  await reader.locator('#thread .run.live').waitFor({ state: 'detached' });
+  const afterFinal = await readingPosition(reader);
+  assert.equal(afterFinal.top, beforeFinal.top, 'the finished turn preserves the position inside Thinking');
+  assert(Math.abs(afterFinal.offset - beforeFinal.offset) <= 3, `the Thinking block stays at the same place in the viewport (${beforeFinal.offset} → ${afterFinal.offset})`);
+  await reader.close();
   await reopened.reload();
   await reopened.getByText('First phrase. Second phrase. Final phrase.').waitFor();
   await historyOnly.bringToFront();

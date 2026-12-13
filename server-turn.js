@@ -52,13 +52,25 @@ async function complete(prompt, body, signal, live, runs) {
   if (!live.complete) throw fail(502, 'Provider stream ended before completion');
 }
 
-function createServerTurns({ workspace, liveChats, getPrompt, getTools, providerMessages, invoke }) {
+function createServerTurns({ workspace, liveChats, getPrompt, getTools, providerMessages, invoke, media, providers }) {
+  const { delegate } = require('./server-delegation');
+  const inspector = require('./server-agent-inspector').createAgentInspector(workspace, liveChats);
+  const record = run => run.delegated?.record() ?? workspace.record('chats', run.chatId);
+  function publish(run) {
+    if (run.delegated) {
+      const calls = run.liveCalls || [...run.calls.values()];
+      const names = calls.filter(c => c.phase).map(c => c.name);
+      run.delegated.call.agentProgress = 'Round ' + run.round + (names.length ? ' · ' + names.join(', ') : ' · Generating…');
+    }
+    liveChats.touch(run.root || run);
+  }
   const prefsFor = async (chat) => {
     const { agentPrefs, normalizeAgentSettings } = await import('./js/agents.mjs');
     return agentPrefs(normalizeAgentSettings(workspace.store.get('config', 'settings') || {}), chat);
   };
 
   function checkpoint(run, assistant = run.assistant, history) {
+    if (run.delegated) return run.delegated.checkpoint(assistant, history);
     const current = workspace.record('chats', run.chatId);
     const messages = current.value?.messages;
     if (liveChats.active.get(run.chatId) !== run || messages?.at(-1)?.id !== run.assistant.id) throw fail(409, 'The running chat changed');
@@ -73,7 +85,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     if (run.steered || gate?.aborted) return Promise.resolve({});
     return new Promise((resolve, reject) => {
       const abort = () => finish(null, signal.reason);
-      const cancelPending = () => { if (!run.waiting?.claim) finish({}); };
+      const cancelPending = () => { if (data.childSignal?.aborted || !run.waiting?.claim) finish({}); };
       const finish = (value, error) => {
         signal.removeEventListener('abort', abort);
         gate?.removeEventListener('abort', cancelPending);
@@ -136,17 +148,20 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
   function toolQueue(run, tools, createToolQueue, internalCall, early) {
     const signal = run.controller.signal;
     const definitions = new Map(tools.map((tool) => [tool.function.name, tool]));
-    let interactionQueue = Promise.resolve();
-    const interact = (data, gate) => {
-      const outcome = interactionQueue.then(() => pause(run, data, gate));
-      interactionQueue = outcome;
+    const root = run.root || run;
+    root.interactionQueue ??= Promise.resolve();
+    const interact = (data, gate = signal) => {
+      const outcome = root.interactionQueue.then(() => pause(root, run.delegated ? { ...data, childSignal: signal } : data, gate));
+      root.interactionQueue = outcome.catch(() => {});
       return outcome;
     };
     const approve = async (call, gate) => {
       const spec = definitions.get(call.name);
-      const current = workspace.record('chats', run.chatId).value;
+      const current = record(run).value;
       const prefs = await prefsFor(current);
-      const allowed = (profile) => spec && (profile.agentTools ? profile.agentTools.includes(call.name) : !profile.disabledTools.includes(call.name));
+      const allowed = (profile) => spec && (!run.delegated || profile.agentId === current.agentId)
+        && (spec.function.name === 'agent' || spec.function.name === 'list_available_agents'
+          || (profile.agentTools ? profile.agentTools.includes(call.name) : !profile.disabledTools.includes(call.name)));
       const unavailable = { content: 'Tool ' + call.name + ' is unavailable to this agent.', isError: true };
       if (!allowed(prefs)) return unavailable;
       const grant = JSON.stringify([prefs.agentId, call.name]);
@@ -155,17 +170,24 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         return { content: 'Approval was not granted for ' + call.name + '.', isError: true };
       }
       signal.throwIfAborted();
-      const latest = await prefsFor(workspace.record('chats', run.chatId).value);
+      const latest = await prefsFor(record(run).value);
       if (latest.agentId !== prefs.agentId || !allowed(latest)) return unavailable;
     };
     const execute = async (call, begin, gate) => {
       const spec = definitions.get(call.name);
+      if (call.name === 'agent' || call.name === 'list_available_agents') {
+        begin();
+        const result = await delegate({ run, call, prefsFor, workspace, providers, media, generate, gate, inspector });
+        for (const ref of result.media || []) run.delegated?.ids.add(ref.id);
+        return result;
+      }
       if (spec.serverId === 'alarm') {
         return (await interact({ kind: 'browser-tool', call, begin }, gate)).result
           || { content: 'The browser tool did not return a result.', isError: true };
       }
       begin();
       const result = await invoke(spec, call, run, signal);
+      for (const ref of result.media || []) run.delegated?.ids.add(ref.id);
       if (!result.render) return result;
       const { render, ...output } = result;
       return (await interact({ kind: 'browser-tool', call, render, result: output })).result
@@ -175,7 +197,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
       parallel: run.prefs.parallelTools !== false, early, signal, approve, execute,
       include: (call) => !run.submit || !internalCall(call.name),
       canStart: (call) => definitions.has(call.name),
-      update: () => liveChats.touch(run),
+      update: () => publish(run),
     });
   }
 
@@ -185,6 +207,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     const { speechForSubmission } = await import('./js/tts-config.mjs');
     const { readGenerationUsage } = await import('./js/generation-stats.mjs');
     const { HostedContextManager } = await import('./js/server-context.mjs');
+    const { setTurnSummary } = await import('./js/compaction-policy.mjs');
     const { createToolQueue } = await import('./js/tool-queue.mjs');
     run.readUsage = readGenerationUsage;
     const { source, request, toolNames } = input;
@@ -196,10 +219,11 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
       return true;
     };
     const context = new HostedContextManager({
-      run, source, continued: input.continued === true, toolNames, prefsFor, getPrompt, getTools, providerMessages, readPromptJson,
-      record: () => workspace.record('chats', run.chatId),
+      run, source, continued: input.continued === true, toolNames, prefsFor, getTools, providerMessages, readPromptJson,
+      getPrompt: (source, countTarget) => getPrompt(source, countTarget, run.delegated),
+      record: () => record(run),
       checkpoint: (message, history) => checkpoint(run, message, history),
-      publish: () => liveChats.touch(run),
+      publish: () => publish(run),
     });
     const recordRound = (round) => {
       context.appendAssistantRound(round);
@@ -209,7 +233,6 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     let rounds = 0;
     let reminders = 0;
     let recovery = source.delta.recovery;
-    let recoveryThinking = '';
     let inProgress;
     const currentRound = (calls) => ({
       text: run.submit ? '' : run.text, think: run.think, field: run.field,
@@ -236,7 +259,11 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
           tools = prepared.tools;
           requireSpeech = prompt.requireSpeech;
           run.context = stats;
-          liveChats.touch(run);
+          if (run.delegated) {
+            run.system = prompt.messages.find(m => m.role === 'system')?.content || '';
+            run.lastContextTokens = stats?.used;
+          }
+          publish(run);
           run.defaultReasoningEffort = prompt.defaultReasoningEffort;
           queue = toolQueue(run, tools || [], createToolQueue, internalCall, !recovery && run.prefs.earlyParallelTools !== false);
           run.toolQueue = queue;
@@ -283,20 +310,21 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         if (submission) {
           inProgress.text = submission.answer;
           inProgress.speech = speechForSubmission(run.prefs, submission);
-          assistant.turnSummary = submission.summary;
+          setTurnSummary(assistant, submission.summary);
         } else if (run.submit && !work.length && input.continued && !requireSpeech) {
           inProgress.text = run.text;
         } else if (run.submit && (!work.length || recovery)) {
           if (interruptForSteering() || reminders >= 2) {
             assistant.aborted = !run.steered || undefined;
-            if (run.steered) inProgress.think ||= recoveryThinking;
+            if (run.steered && !inProgress.think && recovery && assistant.rounds.at(-1)?.submissionRetry) {
+              delete assistant.rounds.at(-1).submissionRetry;
+            }
             recordRound(inProgress);
             inProgress = null;
             break;
           }
-          recoveryThinking = inProgress.think;
           recovery = { id: 'system_' + token(), draft: run.text, reasoning: source.delta.caps?.think && !run.prefs.dropReasoning ? run.think : '', field: run.field || 'reasoning_content' };
-          recordRound({ ...inProgress, think: '' });
+          recordRound({ ...inProgress, submissionRetry: true });
           inProgress = null;
           reminders++;
           rounds--;
@@ -317,7 +345,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         inProgress = null;
         if (!work.length || interrupted) break;
         if (rounds >= limit) {
-          const decision = run.prefs.continueButton !== false ? await pause(run, { kind: 'round-limit', limit }) : {};
+          const decision = !run.delegated && run.prefs.continueButton !== false ? await pause(run, { kind: 'round-limit', limit }) : {};
           if (!decision.more) {
             if (!interruptForSteering()) assistant.capped = limit;
             checkpoint(run);
@@ -328,7 +356,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         }
       }
     } catch (error) {
-      if (liveChats.active.get(run.chatId) !== run) return;
+      if (liveChats.active.get(run.chatId) !== (run.root || run)) return;
       assistant.aborted = true;
       if (!signal.aborted) assistant.runError = error.message;
       if (inProgress) {
@@ -340,7 +368,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
         recordRound(currentRound([]));
       } else checkpoint(run);
     } finally {
-      liveChats.forget(run);
+      if (!run.delegated) liveChats.forget(run);
     }
   }
 
@@ -384,7 +412,7 @@ function createServerTurns({ workspace, liveChats, getPrompt, getTools, provider
     return { id };
   }
 
-  return { start, status, action };
+  return { start, status, action, inspect: inspector.inspect };
 }
 
 module.exports = { createServerTurns };

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { HostedContextManager } from '../js/server-context.mjs';
 import { estimatePrompt } from '../js/prompt-estimate.mjs';
 import { replayChat, strippedSummaryPrompt } from '../js/prompt-data.mjs';
-import { planEarlierTurnSummary, retainCompactionAfterRoundCut, useSavedToolSummary } from '../js/compaction-policy.mjs';
+import { planEarlierTurnSummary, retainCompactionAfterRoundCut, useSavedToolSummary, setTurnSummary } from '../js/compaction-policy.mjs';
+import { summarizeParts, summaryPart, summaryText } from '../js/summary-core.mjs';
 import { storedPrompt } from '../server-prompt.js';
 
 {
@@ -16,6 +17,11 @@ import { storedPrompt } from '../server-prompt.js';
   assert.equal(continued.turnSummary, 'Summary from before Continue');
   assert.equal(continued.contextFold.complete, true);
   assert.equal(continued.contextResumeFrom, 1);
+  setTurnSummary(continued, 'Details from a later Continue');
+  setTurnSummary(continued, 'Another Continue');
+  retainCompactionAfterRoundCut(continued);
+  assert.equal(continued.turnSummary, 'Summary from before Continue');
+  assert(!JSON.stringify(continued).includes('later Continue'));
 
   const incomplete = {
     rounds: [{ calls: [{ name: 'demo' }] }],
@@ -45,10 +51,10 @@ const original = [
   ...Array.from({ length: 10 }, () => ({ role: 'tool', content: 't'.repeat(1_000) })),
 ];
 const round = (tokens) => ({ text: '', think: '', calls: [{ name: 'demo', args: '{}', result: 'ok' }], usage: { prompt_tokens: tokens }, ms: 1 });
-const setup = (autoCompact = true, { saved, previous = [], count, messages = original, replay = false, model, window = 262144 } = {}) => {
+const setup = (autoCompact = true, { saved, previous = [], count, messages = original, replay = false, model, window = 262144, initial, respond } = {}) => {
   const assistant = saved ? structuredClone(saved) : { id: 'fixture', role: 'assistant', rounds: [], content: '', thinking: '', toolCalls: [] };
   let head = 0, misses = 0, summaries = 0;
-  let meta;
+  let meta = initial;
   const summaryKinds = [];
   const compactionTargets = [];
   const record = () => ({ head, value: { ...meta, providerId: 'fixture-provider', messages: [...previous, assistant] } });
@@ -63,7 +69,7 @@ const setup = (autoCompact = true, { saved, previous = [], count, messages = ori
       if (history) {
         assert.equal(history.head, head);
         if (history.meta) meta = history.meta;
-        else previous = previous.slice(0, history.keep).concat(history.messages.slice(0, -1));
+        if (history.messages) previous = previous.slice(0, history.keep).concat(history.messages.slice(0, -1));
       }
       head++;
     },
@@ -90,6 +96,7 @@ const setup = (autoCompact = true, { saved, previous = [], count, messages = ori
         return typeof counted === 'number' ? { input_tokens: counted } : counted;
       }
       summaryKinds.push(kind);
+      if (respond) return respond(payload, kind);
       if (kind === 'stripped-summary') {
         const transcript = payload.at(-1).content;
         assert.match(transcript, /ASSISTANT HANDOFF: Handoff 0/);
@@ -233,4 +240,44 @@ assert.equal((await request(nextTurn.context)).stats.used, 239696);
 const changedModel = setup(false, { previous: [measuredTurn.assistant], model: 'other', messages: rawBelowThreshold });
 assert((await request(changedModel.context)).stats.used < 222822);
 
+const rolling = { strippedSummary: { text: 'prev '.repeat(450), ids: ['old'] },
+  messages: [{ role: 'user', id: 'next', content: 'KEEP_THIS_REQUIREMENT' }] };
+assert.match(strippedSummaryPrompt(rolling, ['next'], 1024)[1].content, /KEEP_THIS_REQUIREMENT/);
+
+for (const tokens of [5000, 5001]) {
+  const text = 'x'.repeat(tokens * 4);
+  const notes = setup(true, { initial: { strippedSummary: { text, ids: ['old'] } },
+    window: 16384, replay: true, count: payload => payload.some(m => m.content?.includes?.('Summary of stripped turns') && m.content.includes(text))
+      ? 14500 : estimatePrompt(payload),
+    respond(payload) {
+      assert.match(payload[0].content, /Condense this old/);
+      return { choices: [{ finish_reason: 'stop', message: { content: 'short version' } }] };
+    } });
+  await request(notes.context);
+  assert.equal(notes.record().value.strippedSummary.text, tokens === 5000 ? text : 'short version');
+  assert.equal(notes.summaryKinds.length, tokens === 5000 ? 0 : 1);
+}
+
+for (const [previous, saved] of [[largeEarlierTurn, active], [[], largeActive]]) {
+  const truncated = setup(true, { previous, saved, replay: true, count: estimatePrompt,
+    respond: () => ({ choices: [{ finish_reason: 'length', message: { content: 'partial' } }] }) });
+  await assert.rejects(request(truncated.context), /Incomplete summary/);
+  assert.equal(truncated.record().value.strippedSummary, undefined);
+  assert.equal(truncated.assistant.roundsFrom, undefined);
+}
+assert.throws(() => summaryText({ text: '<think>unfinished' }), /empty summary/);
+const transcript = 'first' + '😀'.repeat(9000) + 'last tool result';
+const segments = [];
+const merged = await summarizeParts(transcript, 1500,
+  part => ({ part, messages: summaryPart(transcript, part) }),
+  prompt => estimatePrompt(prompt.messages),
+  ({ part, messages }) => {
+    if (segments.length) assert.match(messages[0].content, /Previous handoff:/);
+    const slice = transcript.slice(part.start, part.end);
+    assert(slice.isWellFormed());
+    segments.push(slice);
+    return slice.endsWith('last tool result') ? 'complete' : 'partial handoff';
+  });
+assert.equal(segments.join(''), transcript);
+assert.equal(merged, 'complete');
 console.log('PASS  Hosted compaction stages, append-only replay, and hard limits');

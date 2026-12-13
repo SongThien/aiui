@@ -1,4 +1,6 @@
 /* Chat list + message thread rendering. */
+import { inspectButton } from './agent-inspector.js';
+import { compactArgs, toolInput, toolOutput } from './tool-input.js';
 import { activeId, busy, capsOf, chat, chats, chatHistoryOffset, flushServerChats, loadOlderChatTurns, deleteChat, isRemoteRunning, prov, requestPrefs, running, saveChats, serverLiveMessage, serverManagedRun, settings, switchChat } from './state.js';
 import { continueChat, deleteFromRound, deleteUserMessage, editMessage, regenerate, send } from './chat.js';
 import { compact, lastHostedPrompt, peek, peekAsync, scaleFactor } from './context.js';
@@ -10,7 +12,7 @@ import { submissionToolFor } from './submission.mjs';
 import { requiresSpeech } from './tts-config.mjs';
 import { messageSpeech, playSpeech } from './tts.js';
 import { effortLabel } from './sampling-core.mjs';
-import { $, chime, esc, firstLine, fmtTok, md, notify, openLightbox, pretty, toast } from './util.js';
+import { $, chime, esc, firstLine, fmtTok, md, notify, openLightbox, toast } from './util.js';
 import { canvas, deleteCanvasTurn, previewCanvasCall } from './canvas.js';
 import { mediaIcon, mediaLinks, mediaOpen, mediaUrl } from './media.js';
 import { mediaInfo } from './media-store.js';
@@ -19,7 +21,7 @@ import { assistantContext, checkpointIndex, nativeVideoEnabled, strippedMessageI
 import { contextLabels, contextRoundKind, contextSummaryNumbers, hasRoundContent } from './context-inspection.mjs';
 import { openContextPanel } from './context-panel.js';
 import { CHAT_PAGE_TURNS, startsChatTurn } from './chat-window.mjs';
-import { autoGrow, closeMobileSidebar } from './main.js';
+import { closeMobileSidebar } from './main.js';
 import { anchorPop, closePops, renderAgentPicker } from './settings.js';
 import { createTurnNavigation } from './turn-navigation.js';
 
@@ -31,21 +33,34 @@ mediaLinks();   // links in the model's own answers resolve wherever they are cl
    There is deliberately no threshold band — a range pulls the user back down
    while they have scrolled up only a little, so the page fights their scroll. */
 let stickToBottom = true;
-let pinnedThreadTop = null;
-const atBottom = (box) => box.scrollHeight - box.scrollTop - box.clientHeight <= 4;
+const followingLatest = () => stickToBottom && !settings.noAutoScroll;
+let writtenThreadTop = null;
+// Allow for fractional scrollTop, without treating an upward scroll as a return to the end.
+const atBottom = (box) => box.scrollHeight - box.scrollTop - box.clientHeight <= 1;
+const syncScrollFollow = (box) => {
+  const following = followingLatest();
+  box.classList.toggle('follow-latest', following);
+  return following;
+};
 /* The pane's CSS opts every programmatic scroll into a smooth animation, but a
    pin must land at once: an animated pin fired scroll events the whole way,
    each one reading as "the user scrolled up" — so long jumps (a reload, a
    regenerate of a long chat) switched the follow off mid-flight and stranded
    the view above the end. The inline override wins over the stylesheet. */
-const pinToBottom = (box) => {
-  if (settings.noAutoScroll || !stickToBottom) return;
+const writeThreadTop = (box, top) => {
   box.style.scrollBehavior = 'auto';
-  box.scrollTop = box.scrollHeight;
-  pinnedThreadTop = box.scrollTop;
+  box.scrollTop = top;
+  writtenThreadTop = box.scrollTop;
   box.style.scrollBehavior = '';
 };
-const setStickToBottom = (v) => { stickToBottom = v; };
+const pinToBottom = (box) => {
+  if (syncScrollFollow(box)) writeThreadTop(box, box.scrollHeight);
+};
+const setStickToBottom = (v) => {
+  if (!v) gliding = 0;
+  stickToBottom = v;
+  syncScrollFollow($('thread'));
+};
 
 /* Scroll-to-latest: the round chip above the composer shows whenever the
    thread sits scrolled up from its end, and a click glides back down. While
@@ -66,7 +81,7 @@ const turnNavigation = createTurnNavigation($('thread'), (turn) => {
 }, saveChats);
 $('scrollDown').onclick = () => {
   const box = $('thread');
-  stickToBottom = true;
+  setStickToBottom(true);
   box.querySelectorAll('details.run.live[open]').forEach(followLatestThinking);
   gliding = Date.now() + 1000; // a smooth scroll lands well inside this window
   syncScrollBtn();
@@ -74,13 +89,14 @@ $('scrollDown').onclick = () => {
 };
 $('thread').addEventListener('scroll', () => {
   const box = $('thread');
-  // A queued scroll event from our own pin must not undo a reader's scroll in Thinking.
-  const wasPinned = box.scrollTop === pinnedThreadTop;
-  pinnedThreadTop = null;
-  if (!wasPinned && Date.now() >= gliding) {
-    const wasFollowing = stickToBottom;
-    stickToBottom = atBottom(box);
-    if (!wasFollowing && stickToBottom) box.querySelectorAll('details.run.live[open]').forEach(followLatestThinking);
+  // A queued scroll event from a rebuild or pin is not a reader scroll.
+  if (box.scrollTop !== writtenThreadTop) {
+    writtenThreadTop = null;
+    if (Date.now() >= gliding) {
+      const wasFollowing = stickToBottom;
+      setStickToBottom(atBottom(box));
+      if (!wasFollowing && stickToBottom) box.querySelectorAll('details.run.live[open]').forEach(followLatestThinking);
+    }
   }
   syncScrollBtn();
   turnNavigation.sync();
@@ -88,15 +104,10 @@ $('thread').addEventListener('scroll', () => {
 $('thread').addEventListener('click', (e) => {
   const summary = e.target.closest('details.run.live > summary');
   if (!summary || summary.parentElement.open || e.defaultPrevented) return;
-  // Opening a live work log starts following its newest reasoning block.
+  // Opening a log while reading must never opt the reader back into follow.
+  if (!followingLatest()) return;
   gliding = 0;
-  setStickToBottom(true);
   const run = summary.parentElement;
-  if (!liveMounts.get(activeId)?.node.contains(run)) {
-    followLatestThinking(run);
-    requestAnimationFrame(() => pinToBottom($('thread')));
-    return;
-  }
   e.preventDefault();
   run.open = true;
   followLatestThinking(run);
@@ -106,9 +117,25 @@ $('thread').addEventListener('click', (e) => {
 // Only automatically opened blocks are closed when a new round starts. A
 // block touched by the reader belongs to them and stays in their chosen state.
 const followedThinking = new WeakMap();
-const watchedThinking = new WeakSet();
+const thinkingPinnedTop = new WeakMap();
+const openLiveThinking = '.run.live[open] .thinking[open] > :is(pre, .tmd)';
+$('thread').addEventListener('wheel', (event) => {
+  if (event.deltaY >= 0) return;
+  const content = event.target.closest(openLiveThinking);
+  if (content?.scrollTop > 0 || $('thread').scrollTop > 0) setStickToBottom(false);
+}, { passive: true });
+$('thread').addEventListener('scroll', (event) => {
+  const content = event.target;
+  if (!content.matches(openLiveThinking) || content.scrollTop === thinkingPinnedTop.get(content)) return;
+  thinkingPinnedTop.delete(content);
+  if (!atBottom(content)) setStickToBottom(false);
+  else if (followedThinking.get(content.closest('.run')) === content.parentElement && atBottom($('thread'))) {
+    setStickToBottom(true);
+  }
+}, { capture: true, passive: true });
+
 function followLatestThinking(run) {
-  if (!run || (!run.open && !stickToBottom) || !stickToBottom) return;
+  if (!run?.open || !followingLatest()) return;
   const latest = [...run.querySelectorAll('.run-inner > .thinking')].at(-1);
   const previous = followedThinking.get(run);
   if (previous && previous !== latest && !previous.dataset.readerTouched) previous.open = false;
@@ -117,18 +144,10 @@ function followLatestThinking(run) {
     followedThinking.set(run, latest);
   }
   const content = latest?.querySelector('pre, .tmd');
-  if (content && !watchedThinking.has(content)) {
-    watchedThinking.add(content);
-    content.addEventListener('wheel', (event) => {
-      if (event.deltaY < 0 && content.scrollTop > 0) setStickToBottom(false);
-    }, { passive: true });
-    content.addEventListener('scroll', () => {
-      if (followedThinking.get(run) !== latest) return;
-      if (content.scrollHeight - content.scrollTop - content.clientHeight > 4) setStickToBottom(false);
-      else if (atBottom($('thread'))) setStickToBottom(true);
-    }, { passive: true });
+  if (content && latest.open) {
+    content.scrollTop = content.scrollHeight;
+    thinkingPinnedTop.set(content, content.scrollTop);
   }
-  if (content && latest.open && !settings.noAutoScroll) content.scrollTop = content.scrollHeight;
 }
 $('thread').addEventListener('click', (e) => {
   const summary = e.target.closest('details.run.live .thinking > summary');
@@ -315,6 +334,45 @@ function contextLink(label, id, key, round, chatId) {
   return link;
 }
 
+function captureReadingPosition(box, inner) {
+  const viewport = box.getBoundingClientRect();
+  const firstVisible = (selector) => [...inner.querySelectorAll(selector)].find((node) => {
+    const rect = node.getBoundingClientRect();
+    return rect.height > 0 && rect.bottom > viewport.top && rect.top < viewport.bottom;
+  });
+  const thinking = firstVisible('.run[open] .thinking[open][data-thinking-round]');
+  const message = thinking?.closest('[data-mid]') || firstVisible('.msg[data-mid], .assistant-continuation[data-mid]');
+  const anchor = thinking?.querySelector('pre, .tmd') || message;
+  return {
+    top: box.scrollTop,
+    id: message?.dataset.mid,
+    round: thinking?.dataset.thinkingRound,
+    offset: anchor ? anchor.getBoundingClientRect().top - viewport.top : 0,
+  };
+}
+
+function restoreReadingPosition(box, inner, position) {
+  const message = position.id && inner.querySelector(`[data-mid="${CSS.escape(position.id)}"]`);
+  const anchor = position.round == null ? message
+    : message?.querySelector(`.thinking[data-thinking-round="${CSS.escape(position.round)}"] > :is(pre, .tmd)`);
+  const top = anchor
+    ? box.scrollTop + anchor.getBoundingClientRect().top - box.getBoundingClientRect().top - position.offset
+    : position.top;
+  if (Math.abs(box.scrollTop - top) > 0.5) writeThreadTop(box, top);
+  else writtenThreadTop = box.scrollTop;
+}
+
+// Switching busy state reveals round headings even before the next repaint.
+export function setRunActive(active) {
+  if (document.body.classList.contains('run-active') === active) return;
+  const box = $('thread');
+  const inner = box.firstElementChild;
+  const position = inner && !followingLatest() && captureReadingPosition(box, inner);
+  document.body.classList.toggle('run-active', active);
+  if (position) restoreReadingPosition(box, inner, position);
+  else pinToBottom(box);
+}
+
 function renderThread() {
   const box = $('thread');
   const c = chat();
@@ -323,9 +381,22 @@ function renderThread() {
   // Live updates rebuild the thread, so carry over the open folds for this chat.
   const openRuns = new Map();
   const openSteering = new Set();
+  const thinkingScrolls = new Map();
+  let readingPosition;
   if (c && previous?.dataset.chatId === c.id) {
+    if (!followingLatest()) readingPosition = captureReadingPosition(box, previous);
     for (const run of previous.querySelectorAll(':is(.msg.assistant, .assistant-continuation) > .msg-body > details.run[open]')) {
-      openRuns.set(run.parentElement.parentElement.dataset.mid, run.classList.contains('live'));
+      const thinking = new Map();
+      for (const block of run.querySelectorAll(':scope > .run-inner > .thinking[data-thinking-round]')) {
+        const round = block.dataset.thinkingRound;
+        const prior = thinking.get(round);
+        const scroll = block.open ? block.querySelector('pre, .tmd')?.scrollTop : prior?.scroll;
+        thinking.set(round, {
+          open: block.open || prior?.open, touched: block.dataset.readerTouched || prior?.touched,
+          followed: followedThinking.get(run) === block, scroll,
+        });
+      }
+      openRuns.set(run.parentElement.parentElement.dataset.mid, { thinking, live: run.classList.contains('live') });
     }
     for (const card of previous.querySelectorAll('.steering-item[open]')) openSteering.add(card.dataset.mid);
   }
@@ -335,19 +406,7 @@ function renderThread() {
     box.innerHTML = `<div class="empty">
       <h1>What can I do for you?</h1>
       <p>Attach images, audio, video, PDFs or text files, and let MCP tools reach outside the browser.</p>
-      <div class="sugs">
-        <button>Describe everything visible in this image</button>
-        <button>Transcribe and summarise this recording</button>
-        <button>List the tools you have available and use one</button>
-      </div></div>`;
-    box.querySelectorAll('.sugs button').forEach((b, i) => {
-      b.onclick = () => {
-        if (i === 0) { $('filePick').click(); $('input').value = b.textContent; }
-        else if (i === 1) { $('input').value = b.textContent; }
-        else { $('input').value = 'List the MCP tools you can call, then call the most interesting one and tell me what happened.'; }
-        autoGrow(); $('input').focus();
-      };
-    });
+    </div>`;
     const runningChats = chats.filter(({ id }) => running(id) || isRemoteRunning(id));
     if (runningChats.length) {
       const links = document.createElement('div');
@@ -405,10 +464,21 @@ function renderThread() {
     }
     if (reuse) updateSummaryBadge(el.querySelector('.msg-head'), m, mode, whole);
     if (reuse) reusedLive = true;
-    if (openRuns.has(m.id)) {
+    const previousRun = openRuns.get(m.id);
+    if (previousRun) {
       const run = el.querySelector(':scope > .msg-body > details.run');
-      // Hosted progress marks the rendered fold live, not the saved message.
-      if (run && (!openRuns.get(m.id) || run.classList.contains('live'))) run.open = true;
+      if (run && !(previousRun.live && !run.classList.contains('live') && followingLatest())) {
+        run.open = true;
+        for (const block of run.querySelectorAll(':scope > .run-inner > .thinking[data-thinking-round]')) {
+          const state = previousRun.thinking.get(block.dataset.thinkingRound);
+          if (!state) continue;
+          block.open = state.open;
+          if (state.followed) followedThinking.set(run, block);
+          if (state.touched) block.dataset.readerTouched = state.touched;
+          const content = state.open && block.querySelector('pre, .tmd');
+          if (content && state.scroll != null) thinkingScrolls.set(content, state.scroll);
+        }
+      }
     }
     el.classList.toggle('compacted', dimmed.has(m.id) || summarized.has(m.id));
     if (m.role === 'assistant') {
@@ -434,13 +504,22 @@ function renderThread() {
     if (lastOmittedTurn) lastOmittedTurn.after(bar);
     else inner.insertBefore(bar, inner.querySelector(':scope > .turn'));
   }
-  box.innerHTML = '';
-  box.appendChild(inner);
+  const overflowAnchor = box.style.overflowAnchor;
+  if (readingPosition) box.style.overflowAnchor = 'none';
+  box.replaceChildren(inner);
+  for (const [content, scroll] of thinkingScrolls) {
+    content.scrollTop = scroll;
+    thinkingPinnedTop.set(content, content.scrollTop);
+  }
   watchThread(inner);
+  inner.querySelectorAll('details.run.live[open]').forEach(followLatestThinking);
   turnNavigation.render(c, inner);
-  pinToBottom(box);
-  syncScrollBtn();
   renderTokenHint();
+  if (readingPosition) {
+    restoreReadingPosition(box, inner, readingPosition);
+    box.style.overflowAnchor = overflowAnchor;
+  } else pinToBottom(box);
+  syncScrollBtn();
 }
 
 function renderLiveProgress(chatId, msgId) {
@@ -1370,7 +1449,7 @@ function paintRounds(body, m, mode, whole, steeringCards, summaryNumber) {
     }
     if (thinking) {
       const effort = round.defaultReasoningEffort || '';
-      block(work, `think:${i}:${effort}`, round.think, () => thinkingBox('', { effort }), (node) => {
+      block(work, `think:${i}:${effort}`, round.think, () => thinkingBox('', { effort, round: i }), (node) => {
         setText(node.querySelector('.tval'), firstLine(round.think));
         if (settings.thinkingMarkdown) paintInto(node.querySelector('.tmd'), md(round.think));
         else setText(node.querySelector('pre'), round.think);
@@ -1384,7 +1463,7 @@ function paintRounds(body, m, mode, whole, steeringCards, summaryNumber) {
       const key = `tool:${i}:${j}:${tc.id || ''}`;
       block(work, key, m.remoteLive ? JSON.stringify(tc) : tc, () => toolItem(tc, false, stopped), (node, existing) => {
         // A tool result can change, but the expanded card stays open.
-        if (existing) node.replaceChildren(...toolItem(tc, false, stopped).childNodes);
+        if (existing) node.replaceChildren(...toolItem(tc, false, stopped, node).childNodes);
       });
     });
     const stats = settings.showTurnStats && statsLine(round.usage, round.ms);
@@ -1436,9 +1515,10 @@ function placeRoundNodes(parent, nodes, after = null) {
 }
 
 /* Collapsed reasoning block (reasoning_content / reasoning deltas). Never sent back to the provider. */
-function thinkingBox(text, { effort, live = false } = {}) {
+function thinkingBox(text, { effort, live = false, round } = {}) {
   const box = document.createElement('details');
   box.className = 'thinking';
+  if (round != null) box.dataset.thinkingRound = round;
   box.open = !live && !!settings.expandTools;
   const title = typeof effort === 'string' && effort ? ` title="${esc(`${effortLabel(effort)} (provider default)`)}"` : '';
   const inner = !live && settings.thinkingMarkdown ? `<div class="tmd">${md(text)}</div>` : `<pre>${esc(text)}</pre>`;
@@ -1460,20 +1540,12 @@ function toolsSection(m, steeringCards = []) {
   return box;
 }
 
-const compactArgs = (args) => (args && args !== '{}' ? String(args).replace(/\s+/g, ' ').trim() : '');
 const toolState = (tc, stopped) => tc.isError || (stopped && tc.result == null) ? 'fail'
   : tc.result != null ? 'ok' : tc.phase === 'running' ? 'running' : 'preparing';
 const toolPendingText = (tc, stopped) => stopped ? 'The call did not return a result.'
-  : tc.phase === 'running' ? 'Running…' : tc.phase === 'queued' ? 'Waiting to start…' : 'Receiving input from the model…';
+  : tc.phase === 'running' ? tc.agentProgress || 'Running…' : tc.phase === 'queued' ? 'Waiting to start…' : 'Receiving input from the model…';
 
-const kv = (label, text, cls) => {
-  const row = document.createElement('div');
-  row.className = 'kv' + (cls ? ' ' + cls : '');
-  row.innerHTML = `<span>${label}</span><pre>${esc(text || '(empty)')}</pre>`;
-  return row;
-};
-
-function toolItem(tc, bare, stopped) {
+function toolItem(tc, bare, stopped, previous) {
   if (tc.steering) return steeringItem(tc.steering);
   const item = document.createElement('details');
   item.className = 'tool-item';
@@ -1484,7 +1556,8 @@ function toolItem(tc, bare, stopped) {
   const argPreview = compactArgs(tc.args);
   const preview = argPreview || (tc.result != null ? firstLine(tc.result, 70) : '');
   const state = toolState(tc, stopped);
-  head.innerHTML = `<code>${esc(tc.name || 'tool')}</code>` +
+  const duration = tc.agentMs != null ? ' · ' + (tc.agentMs / 1000).toFixed(1) + 's' : '';
+  head.innerHTML = `<code>${esc(tc.agentName ? 'Agent · ' + tc.agentName + duration : tc.name || 'tool')}</code>` +
     (preview ? `<span class="tval">${esc(preview.slice(0, 90))}${preview.length > 90 ? '…' : ''}</span>` : '') +
     (bare ? '' : `<span class="badge${state === 'fail' ? ' err' : ''}">${state}</span>`);
   const pinId = tc.name === 'canvas__pin_version' && typeof tc.result === 'string' ? /^Pinned\s+(\S+)/.exec(tc.result)?.[1] : '';
@@ -1496,14 +1569,17 @@ function toolItem(tc, bare, stopped) {
     button.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); previewCanvasCall(session, tc.id, pinId); });
     head.appendChild(button);
   }
+  if (tc.inspectionId || (tc.name === 'agent' && tc.agentName && tc.result != null)) {
+    head.append(inspectButton(chat()?.id, tc.inspectionId, tc));
+  }
   item.appendChild(head);
 
-  if (tc.args && tc.args !== '{}') item.appendChild(kv('input', pretty(tc.args), 'in'));
-  if (tc.result != null) item.appendChild(kv('output', tc.result, 'out'));
+  if (tc.args && tc.args !== '{}') item.appendChild(toolInput(tc.args, previous?.querySelector('.tool-input')));
+  if (tc.result != null) item.appendChild(toolOutput(tc.result, previous?.querySelector('.tool-output')));
   else if (!bare) {
     const p = document.createElement('div');
     p.className = 'kv out running';
-    p.innerHTML = `<span>output</span><pre>${toolPendingText(tc, stopped)}</pre>`;
+    p.innerHTML = `<span>output</span><pre>${esc(toolPendingText(tc, stopped))}</pre>`;
     item.appendChild(p);
   }
   // rendered images (canvas__render): shown inside the card, click to open full size
@@ -1594,6 +1670,9 @@ async function hydrate(cell, m, ids) {
 /* A card mounted while the model is still streaming the arguments: the summary
    preview and the expanded input block both follow the text as it arrives. */
 function updateToolArgs(item, tc) {
+  const summary = item.querySelector('.tool-name');
+  if (tc.inspectionId && !summary.querySelector('.inspect-agent')) summary.append(inspectButton(chat()?.id, tc.inspectionId));
+  if (tc.agentName) setText(item.querySelector('.tool-name code'), 'Agent · ' + tc.agentName);
   const preview = compactArgs(tc.args);
   if (!preview) return;
   const head = item.querySelector('.tool-name');
@@ -1604,12 +1683,10 @@ function updateToolArgs(item, tc) {
     head.querySelector('code').after(val);
   }
   setText(val, preview.slice(0, 90) + (preview.length > 90 ? '…' : ''));
-  let row = item.querySelector('.kv.in');
-  if (!row) {
-    row = kv('input', '', 'in');
-    item.insertBefore(row, item.querySelector('.kv.out, .pics') || null);
-  }
-  setText(row.querySelector('pre'), pretty(tc.args));
+  const row = item.querySelector('.tool-input');
+  const next = toolInput(tc.args, row);
+  if (!row) item.insertBefore(next, item.querySelector('.kv.out, .pics') || null);
+  else if (row !== next) row.replaceWith(next);
 }
 
 /* Streaming repaint without the flicker: reconcile `host`'s children against
@@ -1921,7 +1998,7 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
     think(th) {
       if (!th) return;
       if (!thinkBox) {
-        thinkBox = thinkingBox('', { effort: defaultReasoningEffort, live: true });
+        thinkBox = thinkingBox('', { effort: defaultReasoningEffort, live: true, round: m.rounds?.length || 0 });
         thinkText = document.createTextNode('');
         thinkBox.querySelector('pre').appendChild(thinkText);
         thinkVal = thinkBox.querySelector('.tval');
@@ -1953,12 +2030,15 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
       paintThinking();
       typing = false; paint();
       typingEl.remove();
-      if (runBox) runBox.open = false;
       const b = node.querySelector('.msg-head .badge.hint');
       if (b) b.remove();
       if (runBox) { // stop the ticker and settle the strip on its final figures
         clearInterval(runTicker); runTicker = 0;
         runBox.classList.remove('live');
+        if (followingLatest() && runBox.isConnected) {
+          runBox.open = false;
+          pinToBottom($('thread'));
+        }
         const icon = runBox.querySelector('summary .ticon i');
         if (icon) icon.className = 'ri-history-line';
         const n = runInner.querySelectorAll(':scope > .tool-item').length;
@@ -2050,7 +2130,7 @@ function mountMessage(m, chatId, continuing = false, defaultReasoningEffort) {
           tc.result = res.content; tc.isError = res.isError;
           if (res.images?.length) tc.images = res.images;
           if (res.media?.length) tc.media = res.media;
-          const fresh = toolItem(tc);
+          const fresh = toolItem(tc, false, false, item);
           fresh.open = item.open;
           item.replaceWith(fresh); item = fresh;
           scroll();
@@ -2100,10 +2180,9 @@ export function toolApprovalPrompt(view, tool, signal) {
     const box = document.createElement('div');
     box.className = 'tool-approval';
     const title = document.createElement('strong');
-    title.textContent = `Approval required for ${tool.name}`;
+    title.textContent = `Approval required for ${tool.name}` + (tool.requestedBy ? ' · ' + tool.requestedBy : '');
     title.setAttribute('aria-live', 'polite');
-    const args = document.createElement('pre');
-    args.textContent = pretty(tool.args || '{}');
+    const args = toolInput(tool.args || '{}');
     const conversationOption = document.createElement('label');
     conversationOption.className = 'check';
     const allowConversation = document.createElement('input');

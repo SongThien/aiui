@@ -9,7 +9,7 @@ import { defaultImageLimit } from './prompt-data.mjs';
 import { apiBase, headers, TITLE_DEFAULT_PROMPT } from './chat.js';
 import { loadMcpList, mcpTools } from './mcp.js';
 import { mediaGet, mediaPut } from './media-store.js';
-import { api, guestMode } from './server-api.js';
+import { api, guestMode, serverMode } from './server-api.js';
 import { normalizeTtsProvider, normalizeTtsSelection, resolveTts, ttsEndpoint } from './tts-config.mjs';
 import { playSpeech } from './tts.js';
 import { $, esc, fmtTok, notify, toast, uid } from './util.js';
@@ -72,6 +72,7 @@ const SELECT_FIELDS = {
 };
 const TXT_FIELDS = ['titlePrompt', 'samplers', 'customJson', 'customCss'];
 const AGENT_FIELDS = ['agentName', 'systemPrompt', 'agenticTurns', 'unlimitedTurns',
+  'agentDescription', 'delegationEnabled', 'subAgents', 'maxConcurrentAgents', 'maxAgentDepth', 'delegateModel', 'delegateEffort', 'delegateTemperature',
   'agentTtsEnabled', 'agentTtsRequired', 'agentTtsProvider', 'agentTtsVoice'];
 const changedFields = new Set();
 
@@ -142,7 +143,15 @@ function commitChanges() {
   }
   const agent = editedAgent();
   if (agent && AGENT_FIELDS.some((id) => changedFields.has(id))) {
+    const [delegateProvider, delegateModel] = JSON.parse($('delegateModel').value || '["",""]');
     const updates = {
+      description: $('agentDescription').value.trim(), delegateProvider, delegateModel,
+      delegateEffort: $('delegateEffort').value.trim(),
+      delegateTemperature: readNum('delegateTemperature') ?? '',
+      delegationEnabled: $('delegationEnabled').checked,
+      subAgents: [...$('subAgents').querySelectorAll('input:checked')].map(el => el.value),
+      maxConcurrentAgents: Math.floor(readNum('maxConcurrentAgents') ?? 2),
+      maxAgentDepth: Math.floor(readNum('maxAgentDepth') ?? 1),
       name: $('agentName').value.trim() || agent.name,
       systemPrompt: $('systemPrompt').value,
       agenticTurns: toolRoundLimit($('agenticTurns').value),
@@ -150,6 +159,7 @@ function commitChanges() {
       tts: editedTts(),
     };
     updateAgent(agent, updates);
+    $('delegationOptions').hidden = !updates.delegationEnabled;
     $('agentName').value = updates.name;
     const option = [...$('agentProfile').options].find((item) => item.value === agent.id);
     if (option) option.textContent = agentOptionLabel({ id: agent.id, name: updates.name });
@@ -1022,6 +1032,28 @@ function fillAgentEditor() {
   $('agentProfile').innerHTML = agentOptions(true);
   $('agentProfile').value = editingAgentId;
   $('agentName').value = agent.name;
+  $('delegationSettings').hidden = !serverMode();
+  $('agentDescription').value = agent.description || '';
+  $('delegationEnabled').checked = !!agent.delegationEnabled;
+  $('delegationOptions').hidden = !agent.delegationEnabled;
+  $('subAgents').innerHTML = settings.agents.filter(a => a.id !== agent.id).map(a =>
+    `<label class="check"><input type="checkbox" value="${esc(a.id)}" ${agent.subAgents?.includes(a.id) ? 'checked' : ''}> ${esc(a.name)}</label>`
+  ).join('') || '<p class="muted">Create another agent to delegate tasks.</p>';
+  $('maxConcurrentAgents').value = agent.maxConcurrentAgents ?? 2;
+  $('maxAgentDepth').value = agent.maxAgentDepth ?? 1;
+  $('delegateEffort').value = agent.delegateEffort || '';
+  $('delegateTemperature').value = agent.delegateTemperature ?? '';
+  const select = $('delegateModel');
+  select.replaceChildren(new Option('Use caller’s model', ''));
+  for (const provider of settings.providers) {
+    const ids = new Set([provider.model, ...(provider.models || []).map(m => m.id)]);
+    for (const id of ids) if (id) select.add(new Option((provider.name || provider.baseUrl) + ' / ' + id, JSON.stringify([provider.id, id])));
+  }
+  if (agent.delegateProvider) {
+    const saved = JSON.stringify([agent.delegateProvider, agent.delegateModel]);
+    if (![...select.options].some(o => o.value === saved)) select.add(new Option('Unavailable / ' + agent.delegateModel, saved));
+    select.value = saved;
+  }
   $('systemPrompt').value = agent.systemPrompt;
   $('agenticTurns').value = agent.agenticTurns;
   $('unlimitedTurns').checked = $('agenticTurns').disabled = agent.unlimitedTurns;

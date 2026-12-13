@@ -273,6 +273,12 @@ try {
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const pre = first.querySelector('pre');
     const followsText = pre.scrollHeight > pre.clientHeight && pre.scrollHeight - pre.scrollTop - pre.clientHeight <= 4;
+    // A scroll event from the previous pin can arrive after another layout grows the block.
+    pre.firstChild.appendData('\n' + 'late layout\n'.repeat(30));
+    pre.dispatchEvent(new Event('scroll'));
+    view.think('\ntext after the queued scroll');
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const ignoresPinScroll = pre.scrollHeight - pre.scrollTop - pre.clientHeight <= 4;
     pre.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true }));
     pre.scrollTop = 0;
     await new Promise((resolve) => setTimeout(resolve, 80));
@@ -303,16 +309,19 @@ try {
     view.think('fourth reasoning');
     const fourth = run.querySelectorAll('.thinking')[3];
     const stopped = !fourth.open && third.open;
+    run.querySelector('summary').click();
+    run.querySelector('summary').click();
+    const stillReading = run.open && !fourth.open && third.open && !document.getElementById('thread').classList.contains('follow-latest');
     view.rewind();
     view.think('replacement reasoning');
     view.finish();
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const finalText = run.querySelector('.thinking:last-child pre').textContent;
-    const finished = !run.open && !fourth.isConnected && finalText === 'replacement reasoning';
-    return { opened, followsText, respectsScroll, flushedRound, advanced, manualKept, toolKept, stopped, finished };
+    const finished = run.open && third.open && !fourth.isConnected && finalText === 'replacement reasoning';
+    return { opened, followsText, ignoresPinScroll, respectsScroll, flushedRound, advanced, manualKept, toolKept, stopped, stillReading, finished };
   });
   Object.values(follow).every(Boolean)
-    ? ok('live work follows latest thinking, respects reader choices and closes on completion')
+    ? ok('live work follows latest thinking and preserves open blocks on completion')
     : fail('live work follow: ' + JSON.stringify(follow));
 
   // the first tab must not have been disturbed by the mirroring

@@ -39,10 +39,10 @@ function applyPasses(core, messages, passes) {
   return messages;
 }
 
-async function storedPrompt(workspace, providers, source, countTarget) {
+async function storedPrompt(workspace, providers, source, countTarget, delegated) {
   const { chatId, head, delta } = source;
   if (!validId(chatId) || typeof head !== 'string' || !delta) throw fail(400, 'Invalid prompt source');
-  const saved = workspace.record('chats', chatId);
+  const saved = delegated?.record() ?? workspace.record('chats', chatId);
   if (!saved.value) throw fail(404, 'The chat is unavailable on the server');
   if (saved.head !== head) throw Object.assign(fail(409, 'Chat prompt revision changed'), { promptStale: true });
   const chat = saved.value;
@@ -66,6 +66,10 @@ async function storedPrompt(workspace, providers, source, countTarget) {
   const { requiresSpeech } = await import('./js/tts-config.mjs');
   const workspacePrefs = workspace.store.get('config', 'settings') || {};
   const prefs = agentPrefs(normalizeAgentSettings(workspacePrefs), chat);
+  if (delegated) {
+    if (prefs.agentId !== chat.agentId || provider?.id !== chat.providerId) throw fail(409, 'Sub-agent or provider unavailable');
+    prefs.tts = null;
+  }
   const requireSpeech = requiresSpeech(prefs);
   if (typeof delta.sendOriginalVideo === 'boolean') prefs.sendOriginalVideo = delta.sendOriginalVideo;
   const caps = { vision: !!delta.caps?.vision, video: !!delta.caps?.video, think: !!delta.caps?.think, tools: !!delta.caps?.tools };
@@ -85,6 +89,15 @@ async function storedPrompt(workspace, providers, source, countTarget) {
     historyTrimPasses = core.historyTrimPasses(chat);
   } else if (delta.kind === 'title') {
     messages = core.titleMessages(chat, workspacePrefs.titlePrompt);
+  } else if (delta.kind === 'shorten-summary') {
+    const { replayNotes, summaryPart } = await import('./js/summary-core.mjs');
+    const note = replayNotes(chat, prefs.compactMode).find(n => n.field === delta.field && n.assistantId === delta.assistantId);
+    if (!note) throw fail(409, 'Summary is no longer in context');
+    if (countTarget && !delta.part) messages = [{ role: 'user', content: delta.blank ? '' : note.text }];
+    else {
+      messages = summaryPart(note.text, delta.part, true);
+      summaryTokens = 2048;
+    }
   } else if (delta.kind === 'stripped-summary') {
     const { ids, maxChars, maxTokens } = delta;
     const selected = new Set(Array.isArray(ids) ? ids : []);
@@ -111,7 +124,10 @@ async function storedPrompt(workspace, providers, source, countTarget) {
     const assistant = chat.messages.find((item) => item.id === assistantId && item.role === 'assistant');
     if (!Array.isArray(assistant?.rounds) || !Number.isInteger(from) || !Number.isInteger(upto)
       || from < 0 || upto <= from || upto > assistant.rounds.length) throw fail(400, 'Invalid summary range');
-    if (flatLength == null) messages = core.replaySummary(chat, prefs, caps, assistant, from, upto);
+    if (delta.part) {
+      const { summaryPart } = await import('./js/summary-core.mjs');
+      messages = summaryPart(core.roundsTranscript(chat, assistant, from, upto), delta.part);
+    } else if (flatLength == null) messages = core.replaySummary(chat, prefs, caps, assistant, from, upto);
     else {
       if (!Number.isInteger(flatLength) || flatLength < 0) throw fail(400, 'Invalid summary length');
       const text = core.roundsTranscript(chat, assistant, from, upto).slice(0, flatLength);
@@ -129,6 +145,7 @@ async function storedPrompt(workspace, providers, source, countTarget) {
     delete options.tools;
     delete options.messages;
     Object.assign(generation, options);
+    if (delegated && delegated.temperature !== '') generation.temperature = delegated.temperature;
     if (delta.recovery) {
       const { allowSubmission } = await import('./js/submission.mjs');
       allowSubmission(generation);
@@ -146,7 +163,9 @@ async function storedPrompt(workspace, providers, source, countTarget) {
   if (delta.kind === 'chat' && delta.recovery != null) messages = messages.concat(await reminder(delta.recovery, requireSpeech));
   messages = core.limitProviderImages(messages, core.modelImageLimit(provider));
   const defaultReasoningEffort = reasoning.effort ? undefined : reasoning.defaultEffort || undefined;
-  return { target, messages, generation, authorization, configuredTools, defaultReasoningEffort, historyTrimPasses, requireSpeech };
+  const { availableAgents } = await import('./js/agents.mjs');
+  const delegate = caps.tools && availableAgents(prefs, delegated?.ancestors, delegated?.depth).length > 0;
+  return { target, messages, generation, authorization, configuredTools, delegate, defaultReasoningEffort, historyTrimPasses, requireSpeech };
 }
 
 module.exports = { providerForChat, storedPrompt };

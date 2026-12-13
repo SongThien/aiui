@@ -1,12 +1,12 @@
 import { internalCall } from './submission.mjs';
+import { isDelegationTool } from './agents.mjs';
 import { inputTokens, sumGenerationUsage } from './generation-stats.mjs';
-import { ANSWER_CAPS, TOOL_CAPS, applyHistoryTrim, checkpointIndex, roundsTranscript, strippedMessageIds } from './prompt-data.mjs';
-import { CPT, estimatePrompt, estimateFromCalibration, promptCalibration } from './prompt-estimate.mjs';
+import { checkpointIndex, roundsTranscript, strippedMessageIds } from './prompt-data.mjs';
+import { estimatePrompt, estimateFromCalibration, promptCalibration } from './prompt-estimate.mjs';
+import { SUMMARY_THRESHOLD, replayNotes, replaceNote, summarizeParts, summaryPart, summaryText } from './summary-core.mjs';
 import { applyToolCompaction, contextBudget, planEarlierTurnSummary, planToolCompaction, useSavedToolSummary } from './compaction-policy.mjs';
 import { startsChatTurn } from './chat-window.mjs';
 import { compactingRounds, compactingTurns } from './context-inspection.mjs';
-
-const trimSteps = TOOL_CAPS.length + ANSWER_CAPS.length;
 
 export class HostedContextManager {
   #followingTools = false;
@@ -42,15 +42,54 @@ export class HostedContextManager {
     return { used: Math.ceil(raw * (this.#baseline?.scale ?? 1)), raw, exact: false };
   }
 
-  async #fitSummaryPrompt(prompt, head, limit) {
-    let context = await this.#measure(prompt, undefined, head);
-    for (let i = 0; i < trimSteps; i++) {
-      if (context.used <= limit) break;
-      const changed = applyHistoryTrim(prompt.messages, i + 1, i);
-      if (!changed) continue;
-      context = await this.#measure(prompt, undefined, head);
+  async #completeSummary(prompt) {
+    const answer = await this.readPromptJson(prompt, this.providerMessages(prompt.messages), this.signal, 300000);
+    this.signal.throwIfAborted();
+    return summaryText(answer?.choices?.[0]);
+  }
+
+  #parts(prompt, text, head, limit, shorten = false) {
+    return summarizeParts(text, limit,
+      part => ({ ...prompt, messages: summaryPart(text, part, shorten) }),
+      async request => (await this.#measure(request, undefined, head, true)).used,
+      request => this.#completeSummary(request));
+  }
+
+  async #shortenNotes(prefs, prompt, limit) {
+    const { run } = this;
+    const { head, value } = this.record();
+    let framing, changed = false;
+    const next = { ...value, messages: value.messages.map(m => ({ ...m })) };
+    const count = async text => (await this.#measure({ ...prompt, messages: [{ role: 'user', content: text }] }, undefined, head, true)).used;
+    for (const note of replayNotes(value, prefs.compactMode)) {
+      if (new TextEncoder().encode(note.text).length <= SUMMARY_THRESHOLD) continue;
+      framing ??= await count('');
+      const tokens = await count(note.text) - framing;
+      if (tokens <= SUMMARY_THRESHOLD) continue;
+      run.compacting = true;
+      run.compactionTarget = compactingTurns(value, note.ids);
+      this.publish();
+      try {
+        const request = { ...prompt, generation: { model: prompt.generation.model, max_tokens: 2048 } };
+        const text = await this.#parts(request, note.text, head, limit, true);
+        if (await count(text) - framing >= tokens) throw new Error('The model did not shorten the summary.');
+        replaceNote(next, note, text);
+        changed = true;
+      } finally {
+        run.compacting = false;
+        delete run.compactionTarget;
+        this.publish();
+      }
     }
-    return context;
+    if (changed) {
+      const { messages, ...meta } = next;
+      this.checkpoint(run.assistant, { head, keep: 0, messages, meta });
+      const active = messages.find(m => m.id === run.assistant.id);
+      if (active) for (const field of ['earlySummary', 'turnSummary']) {
+        if (active[field] !== value.messages.at(-1)?.[field]) run.assistant[field] = active[field];
+      }
+    }
+    return changed;
   }
 
   async #summarize({ from, upto }, head, limit) {
@@ -62,21 +101,14 @@ export class HostedContextManager {
       const summarySource = { ...source, head, delta: {
         ...source.delta, kind: 'summary', assistantId: run.assistant.id, from, upto, passes: [],
       } };
-      let prompt = await this.getPrompt(summarySource);
-      let context = await this.#fitSummaryPrompt(prompt, head, limit);
+      const prompt = await this.getPrompt(summarySource);
+      const context = await this.#measure(prompt, undefined, head, true);
       if (context.used > limit) {
-        const transcript = roundsTranscript(this.record().value, run.assistant, from, upto);
-        let flatLength = Math.min(transcript.length, Math.floor(limit * 0.9) * CPT);
-        while (context.used > limit) {
-          this.signal.throwIfAborted();
-          prompt = await this.getPrompt({ ...summarySource, delta: { ...summarySource.delta, flatLength } });
-          context = await this.#measure(prompt, undefined, head);
-          if (!flatLength && context.used > limit) return null;
-          flatLength = Math.floor(flatLength * Math.min(0.8, limit / context.used * 0.9));
-        }
+        const value = this.record().value;
+        const assistant = value.messages.find(m => m.id === run.assistant.id);
+        return await this.#parts(prompt, roundsTranscript(value, assistant, from, upto), head, limit);
       }
-      const answer = await this.readPromptJson(prompt, this.providerMessages(prompt.messages), this.signal, 300000);
-      return answer?.choices?.[0]?.message?.content?.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+      return await this.#completeSummary(prompt);
     } finally {
       run.compacting = false;
       delete run.compactionTarget;
@@ -119,10 +151,7 @@ export class HostedContextManager {
     this.publish();
     try {
       const prompt = await this.getPrompt({ ...source, head, delta: { ...source.delta, kind: 'stripped-summary', ...plan, passes: [] } });
-      const answer = await this.readPromptJson(prompt, this.providerMessages(prompt.messages), this.signal, 300000);
-      this.signal.throwIfAborted();
-      const text = answer?.choices?.[0]?.message?.content?.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-      if (!text) throw new Error('The model returned an empty earlier-turn summary.');
+      const text = await this.#completeSummary(prompt);
       const { messages, ...meta } = value;
       meta.strippedSummary = { text, ids: [...strippedMessageIds(value), ...plan.ids] };
       this.checkpoint(run.assistant, { head, meta });
@@ -150,6 +179,7 @@ export class HostedContextManager {
     const shouldCompact = prefs.autoCompact !== false && (retryingOverflow || context.used >= threshold);
     if (shouldCompact) {
       if (this.#foldEarlierToolHistory(prefs)) await rebuild();
+      if (await this.#shortenNotes(prefs, prompt, Math.min(limit, Math.floor(window * 0.8)))) await rebuild();
       let omitRollingSummary = true;
       while (context.used > target) {
         const summarized = await this.#summarizeEarlierTurns(prefs, target, context.used, tools, promptSource, omitRollingSummary);
@@ -160,6 +190,7 @@ export class HostedContextManager {
     }
     const foldRounds = async plan => {
       const text = plan.kind === 'summary' ? await this.#summarize(plan, head, Math.min(limit, Math.floor(window * 0.8))) : null;
+      if (this.record().head !== head) throw new Error('The chat changed during compaction.');
       if (plan.kind !== 'summary' || text) {
         const next = { ...assistant };
         applyToolCompaction(next, plan, text);
@@ -199,10 +230,10 @@ export class HostedContextManager {
         && [saved.estimate, saved.actual, saved.scale].every((n) => Number.isFinite(n) && n > 0))?.hostedPromptCalibration;
     }
     const prefs = await this.prefsFor(value);
-    const permitted = (name) => internalCall(name) ? run.submit
+    const permitted = (name) => isDelegationTool(name) ? !!prompt.delegate : internalCall(name) ? run.submit
       : (prefs.agentTools ? prefs.agentTools.includes(name) : !prefs.disabledTools.includes(name));
-    const all = this.#followingTools && !!source.delta.caps?.tools;
-    let tools = await this.getTools(this.toolNames?.filter(permitted), prompt.configuredTools, all, prompt.requireSpeech);
+    const all = (this.#followingTools || !!run.delegated) && !!source.delta.caps?.tools;
+    let tools = await this.getTools(this.toolNames?.filter(permitted), prompt.configuredTools, all, prompt.requireSpeech, prompt.delegate);
     if (all) tools = tools.filter((tool) => permitted(tool.function.name));
     // Check the actual server-built payload before every completion, including
     // the first call of a Continue after the server and browser have restarted.

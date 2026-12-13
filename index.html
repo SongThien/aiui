@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="css/base.css">
 <link rel="stylesheet" href="css/shell.css">
 <link rel="stylesheet" href="css/thread.css">
+<link rel="stylesheet" href="css/agent-inspector.css">
 <link rel="stylesheet" href="css/composer.css">
 <link rel="stylesheet" href="css/modal.css">
 <link rel="stylesheet" href="css/canvas.css">
@@ -383,6 +384,7 @@
               <button id="deleteAgent" class="ghost danger" type="button">Delete agent</button>
             </div>
             <label class="field"><span>Name</span><input id="agentName" maxlength="80" autocomplete="off"></label>
+            <label class="field"><span>Description for other agents</span><input id="agentDescription" maxlength="300" placeholder="When should another agent call this profile?"></label>
             <label class="field"><span>System prompt</span>
               <textarea id="systemPrompt" rows="5" placeholder="You are a helpful assistant."></textarea>
             </label>
@@ -390,6 +392,24 @@
               <label class="field"><span>Tool rounds per reply</span><input id="agenticTurns" type="number" min="1" max="128" step="1"></label>
               <label class="check"><input id="unlimitedTurns" type="checkbox"> Unlimited tool rounds</label>
             </div>
+            <details id="delegationSettings">
+              <summary>Sub-agents</summary>
+              <label class="check"><input type="checkbox" id="delegationEnabled"> Enable list_available_agents and agent</label>
+              <div id="delegationOptions">
+                <h4>Allowed agents</h4>
+                <div id="subAgents"></div>
+                <div class="grid2">
+                  <label class="field"><span>Max concurrent agents</span><input id="maxConcurrentAgents" type="number" min="1" max="8" step="1"></label>
+                  <label class="field"><span>Max delegation depth</span><input id="maxAgentDepth" type="number" min="1" max="4" step="1"></label>
+                </div>
+              </div>
+              <h4>When called as a sub-agent</h4>
+              <div class="grid2">
+                <label class="field"><span>Model</span><select id="delegateModel"></select></label>
+                <label class="field"><span>Reasoning effort</span><input id="delegateEffort" maxlength="32" placeholder="Model default"></label>
+                <label class="field"><span>Temperature</span><input id="delegateTemperature" type="number" min="0" max="2" step="0.05" placeholder="Use global settings"></label>
+              </div>
+            </details>
             <div id="agentTtsSettings">
               <h3>Text to speech</h3>
               <div class="grid2">

@@ -242,6 +242,8 @@ function createWorkspace(dataDir, account) {
       store.delete('chats', id);
       index.delete(id);
       store.delete('canvas', id);
+      const group = 'inspections/' + id;
+      for (const key of store.ids(group)) store.delete(group, key);
       return { head: null };
     }
     const { meta, keep, messages } = delta;

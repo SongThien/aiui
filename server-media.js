@@ -178,10 +178,13 @@ function createMedia(dataDir, store) {
     return { ...result, content };
   }
 
-  function expandArgs(value) {
-    if (typeof value === 'string') return value.replace(/\bb64\(\s*aiui-media:\/\/([\w-]+)\s*\)/gi, (all, id) => asData(id)?.split(',')[1] || all);
-    if (Array.isArray(value)) return value.map(expandArgs);
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, expandArgs(v)]));
+  function expandArgs(value, allowed) {
+    if (typeof value === 'string') return value.replace(/\bb64\(\s*aiui-media:\/\/([\w-]+)\s*\)/gi, (all, id) => {
+      if (allowed && !allowed.has(id)) throw fail(403, 'Media unavailable to this agent');
+      return asData(id)?.split(',')[1] || all;
+    });
+    if (Array.isArray(value)) return value.map(v => expandArgs(v, allowed));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, expandArgs(v, allowed)]));
     return value;
   }
 

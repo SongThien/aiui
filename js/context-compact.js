@@ -7,8 +7,9 @@ import { startsChatTurn } from './chat-window.mjs';
 import { compactMode } from './submission.mjs';
 import { apiBase, headers, readSse } from './chat.js';
 import { dismiss, notify, toast } from './util.js';
-import { CPT, anchoredEstimate, armTokens, estimate, requestTokens, scaledEstimate } from './context-tokens.js';
-import { ANSWER_CAPS, TOOL_CAPS, buildMessages, capAnswers, capToolOutput } from './context-history.js';
+import { anchoredEstimate, armTokens, estimate, requestTokens, scaledEstimate, textTokens } from './context-tokens.js';
+import { buildMessages } from './context-history.js';
+import { SUMMARY_THRESHOLD, replayNotes, replaceNote, summarizeParts, summaryPart, summaryText } from './summary-core.mjs';
 import { compactingRounds, compactingTurns } from './context-inspection.mjs';
 import { paintCompactionProgress } from './render.js';
 
@@ -73,7 +74,7 @@ import { estimateSavedPrompt, useStoredPrompt } from './prompt-source.js';
 
 const ASK_TIMEOUT = 300_000;
 
-export async function askOnce(messages, p = prov(), maxTokens = 900, samplingMode = 'provider', signal, { limitOutput = false } = {}) {
+export async function askOnce(messages, p = prov(), maxTokens = 900, samplingMode = 'provider', signal, { limitOutput = false, summary = false } = {}) {
   const body = { model: p.model || undefined, messages, stream: false };
   if (samplingMode === 'custom') {
     body.temperature = 0.3;
@@ -89,58 +90,35 @@ export async function askOnce(messages, p = prov(), maxTokens = 900, samplingMod
   }
   if ((res.headers.get('content-type') || '').includes('application/json')) {
     const j = await res.json();
+    if (summary) return summaryText(j.choices?.[0]);
     return j.choices?.[0]?.message?.content || j.choices?.[0]?.text || '';
   }
-  let out = '';
+  let out = '', finish;
   for await (const chunk of readSse(res, signal)) {
+    finish ||= chunk.choices?.[0]?.finish_reason;
     const d = chunk.choices?.[0]?.delta || chunk.choices?.[0]?.message;
     if (typeof d?.content === 'string') out += d.content;
   }
-  return out;
+  return summary ? summaryText({ text: out, finish_reason: finish }) : out;
 }
 
 /* Keep the user request, previous handoff and completed tool rounds in their
    original roles when possible. Fall back to a sized transcript if they do not fit. */
-async function summaryRequest(c, p, a, from, upto, signal, { history = c, head } = {}) {
+async function createRoundsSummary(c, p, a, from, upto, signal, { history = c, head } = {}) {
   const source = { kind: 'summary', assistantId: a.id, from, upto, passes: [] };
   const caps = capsOf(p);
   const { limit } = budget(p, caps, c);
   const req = useStoredPrompt(replaySummary(history, requestPrefs(c), caps, a, from, upto), c, p, source, head);
-  if (limit <= 0) return req;
+  const complete = messages => askOnce(messages, p, 0, requestPrefs(c).samplingMode, signal, { summary: true });
   const measure = async (messages) => {
     signal?.throwIfAborted();
     const exact = await requestTokens(messages, null, p).catch(() => null);
     return exact ?? estimate(messages, null, p);
   };
-  let used = await measure(req);
-  for (let i = 0; i < TOOL_CAPS.length && used > limit; i++) {
-    capToolOutput(req, TOOL_CAPS[i]);
-    source.passes.push(['tools', TOOL_CAPS[i]]);
-    if (ANSWER_CAPS[i]) {
-      capAnswers(req, ANSWER_CAPS[i]);
-      source.passes.push(['answers', ANSWER_CAPS[i]]);
-    }
-    used = await measure(req);
-  }
-  if (used <= limit) return req;
-
+  if (limit <= 0 || await measure(req) <= limit) return complete(req);
   const transcript = roundsTranscript(history, a, from, upto);
-  let flatLength = Math.min(transcript.length, Math.floor(limit * 0.9) * CPT);
-  while (true) {
-    const content = transcript.slice(0, flatLength) + '\n\n' + SUMMARIZE_NUDGE;
-    const flat = useStoredPrompt([{ role: 'user', content }], c, p, { ...source, passes: [], flatLength }, head);
-    const cost = await measure(flat);
-    if (cost <= limit) return flat;
-    if (!flatLength) throw new Error('The context window is too small to fit a summary request.');
-    flatLength = Math.floor(flatLength * Math.min(0.8, limit / cost * 0.9));
-  }
-}
-
-async function createRoundsSummary(c, p, a, from, upto, signal) {
-  const req = await summaryRequest(c, p, a, from, upto, signal);
-  const text = (await askOnce(req, p, 0, requestPrefs(c).samplingMode, signal) || '').trim();
-  if (!text) throw new Error('The model returned an empty tool-round summary.');
-  return text;
+  return summarizeParts(transcript, limit,
+    part => useStoredPrompt(summaryPart(transcript, part), c, p, { ...source, part }, head), measure, complete);
 }
 
 export async function regenerateContextSummary(c, { value: history, head }, entry, signal) {
@@ -150,7 +128,7 @@ export async function regenerateContextSummary(c, { value: history, head }, entr
   let maxTokens = 0;
   if (entry.assistantId) {
     const a = history.messages.find(({ id }) => id === entry.assistantId);
-    request = await summaryRequest(c, p, a, 0, entry.upto || a.rounds.length, signal, { history, head });
+    return createRoundsSummary(c, p, a, 0, entry.upto || a.rounds.length, signal, { history, head });
   } else {
     const { limit } = budget(p, capsOf(p), c);
     maxTokens = Math.min(stripSummaryTokenLimit(prefs.stripSummaryTokens), limit ? Math.max(128, Math.floor(limit / 4)) : Infinity);
@@ -158,7 +136,7 @@ export async function regenerateContextSummary(c, { value: history, head }, entr
     const prompt = strippedSummaryPrompt(history, entry.ids, maxChars, maxTokens, true);
     request = useStoredPrompt(prompt, c, p, { kind: 'original-context-summary', key: entry.key, maxChars, maxTokens }, head);
   }
-  const text = (await askOnce(request, p, maxTokens, prefs.samplingMode, signal, { limitOutput: true }))?.trim();
+  const text = (await askOnce(request, p, maxTokens, prefs.samplingMode, signal, { limitOutput: true, summary: true }))?.trim();
   signal.throwIfAborted();
   if (!text) throw new Error('The model returned an empty summary.');
   return text;
@@ -190,7 +168,7 @@ async function summarizeStrippedTurns(c, p, caps, limit, used, tools, signal, om
   const { ids, maxChars, maxTokens } = plan;
   const prompt = useStoredPrompt(strippedSummaryPrompt(history, ids, maxChars, maxTokens, false, prefs.compactMode), c, p, { kind: 'stripped-summary', ...plan });
   const text = (await withCompactionTarget(c, compactingTurns(history, ids), () =>
-    askOnce(prompt, p, maxTokens, prefs.samplingMode, signal, { limitOutput: true })))?.trim();
+    askOnce(prompt, p, maxTokens, prefs.samplingMode, signal, { limitOutput: true, summary: true })))?.trim();
   signal?.throwIfAborted();
   if (!text) throw new Error('The model returned an empty summary.');
   if (c.strippedSummary !== previous || c.messages.at(-1)?.id !== lastMessage) return false;
@@ -241,6 +219,32 @@ async function compactRounds(c, p, a, { generate = false, keep = rawRounds(c), f
   return false;
 }
 
+async function shortenNotes(c, p, prefs, limit, signal) {
+  let changed = false;
+  for (const note of replayNotes(c, prefs.compactMode)) {
+    if (new TextEncoder().encode(note.text).length <= SUMMARY_THRESHOLD) continue;
+    const source = { kind: 'shorten-summary', field: note.field, assistantId: note.assistantId };
+    const probe = blank => requestTokens(useStoredPrompt([{ role: 'user', content: blank ? '' : note.text }],
+      c, p, { ...source, blank }), null, p).catch(() => null);
+    const count = await probe(false);
+    const tokens = count == null ? scaledEstimate(textTokens(note.text, p), c.id) : count - (await probe(true) ?? 0);
+    if (tokens <= SUMMARY_THRESHOLD) continue;
+    const last = c.messages.at(-1);
+    const text = await withCompactionTarget(c, compactingTurns(c, note.ids), () =>
+      summarizeParts(note.text, limit,
+        part => useStoredPrompt(summaryPart(note.text, part, true), c, p, { ...source, part }),
+        async messages => (await requestTokens(messages, null, p).catch(() => null)) ?? scaledEstimate(estimate(messages, null, p), c.id),
+        messages => askOnce(messages, p, 2048, prefs.samplingMode, signal, { limitOutput: true, summary: true })));
+    signal?.throwIfAborted();
+    if (c.messages.at(-1) !== last) throw new Error('The chat changed during compaction.');
+    if (text.length >= note.text.length) throw new Error('The model did not shorten the summary.');
+    replaceNote(c, note, text);
+    saveChats();
+    changed = true;
+  }
+  return changed;
+}
+
 /* Use saved tool handoffs first, then summarize whole older turns. The
    current turn's tool rounds are the last place to free space. */
 async function compactNow(c, p = prov(c), { tools = null, activeTurn = false, force = false, manual = false, required = false, signal, threshold } = {}) {
@@ -249,6 +253,7 @@ async function compactNow(c, p = prov(c), { tools = null, activeTurn = false, fo
   const caps = capsOf(p);
   const b = budget(p, caps, c);
   if (!b.window) return false;
+  armTokens(p);
   const target = Math.min(compactAllowance(b.window, c), threshold ?? b.limit, required ? b.threshold : b.limit);
   const mode = compactMode(requestPrefs(c).compactMode);
   const foldRounds = mode === 'background' ? (message, opts) => compactRounds(c, p, message, opts) : (message, { keep, complete }) => {
@@ -285,6 +290,7 @@ async function compactNow(c, p = prov(c), { tools = null, activeTurn = false, fo
   }
   if (changed) saveChats();
   if (chatHistoryOffset(c) && !outOfTime() && await compactEarlierChatTurns(c)) changed = true;
+  if (await shortenNotes(c, p, prefs, Math.min(b.limit, Math.floor(b.window * 0.8)), signal)) changed = true;
 
   let used = await body();
   let omitRollingSummary = true;
@@ -369,8 +375,7 @@ export function prefetchTurn(c, a, p = prov(c), upto = (a?.rounds?.length || 0) 
   const job = (async () => {
     let text = '';
     try {
-      const request = await summaryRequest(c, p, a, 0, upto);
-      text = (await askOnce(request, p, 0, requestPrefs(c).samplingMode) || '').trim();
+      text = await createRoundsSummary(c, p, a, 0, upto);
     } catch { return false; }
     if (!text) return false;
     a.prefetched = a.prefetched || {};

@@ -24,7 +24,7 @@ const base = 'http://127.0.0.1:' + port;
 const providers = join(work, 'providers.json');
 writeFileSync(providers, JSON.stringify({
   active: 'mock', providers: [{ id: 'mock', name: 'Mock', preset: 'custom', baseUrl: base + '/mock',
-    apiKey: 'test', model: 'mock', models: [{ id: 'mock', tools: true, manual: true }] }],
+    apiKey: 'test', model: 'mock', models: [{ id: 'mock', tools: true, think: true, manual: true }] }],
 }));
 const server = spawn(process.execPath, ['server.js'], {
   env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), AIUI_LEGACY_LOCAL: '1',
@@ -58,7 +58,7 @@ try {
   });
   await page.route('**/api/mcp/stub/call', (route) => {
     const { arguments: args } = route.request().postDataJSON();
-    const result = `Finding ${args.round}: ` + 'x'.repeat(args.oversized ? 16_000 : 5_400);
+    const result = `Finding ${args.round}: ` + 'x'.repeat(args.oversized ? 16_000 : 5_400) + (args.oversized ? ' Finding 99' : '');
     return route.fulfill({ json: { result: { content: [{ type: 'text', text: result }] } } });
   });
   await page.route('**/mock/chat/completions', async (route) => {
@@ -111,7 +111,9 @@ try {
       liveBadge = await page.locator('.msg.assistant').last().locator('.summary-cache').count() === 1;
     }
     if (user === 'Never submits' || (user === 'Submit after reminder' && !reminded)) {
-      await route.fulfill({ json: { choices: [{ message: { content: 'Unsubmitted draft' } }] } });
+      await route.fulfill({ json: { choices: [{ message: { content: 'Unsubmitted draft',
+        ...(user === 'Submit after reminder' ? { reasoning_content: 'Thinking before the submit retry' } : {}),
+      } }] } });
       return;
     }
     const answer = JSON.stringify({ answer: '**Submitted answer**', turn_summary: 'Saved handoff note',
@@ -174,6 +176,8 @@ try {
     if (index) {
       assert.equal(sent[1].messages.at(-2).tool_calls[0].function.name, 'system_request');
       assert.equal(sent[1].messages.at(-2).content, 'Unsubmitted draft');
+      assert.equal(sent[1].messages.at(-2).reasoning_content, 'Thinking before the submit retry');
+      await page.locator('#thread .thinking .tval').getByText('Thinking before the submit retry', { exact: true }).waitFor({ state: 'attached' });
       assert.ok(sent[0].tools.some((tool) => tool.function.name === 'stub__work'));
       assert.deepEqual(sent[1].tools, sent[0].tools);
       assert.deepEqual(sent[1].messages.slice(0, -2), sent[0].messages);
@@ -182,6 +186,7 @@ try {
     const history = await page.evaluate(async () => (await import('/js/state.js')).chat().messages);
     assert.equal(history.filter((entry) => entry.turnSummary === 'Saved handoff note').length, index + 1);
     assert.doesNotMatch(JSON.stringify(history), /submit_answer|system_request|Unsubmitted draft/);
+    if (index) assert.equal(history.at(-1).rounds[0].think, 'Thinking before the submit retry');
   }
 
   assert.equal(speechRequests.length, 1);
@@ -266,13 +271,14 @@ try {
     const summaries = sent.filter(({ stream }) => !stream);
     const lastRequest = sent.at(-1);
     assert.equal(toolRuns.get(prompt), rounds + 1);
-    assert.equal(summaries.length, folded);
+    assert.equal(summaries.length, rounds === 1 ? 2 : folded);
     assert.ok(summaries.every(({ tools }) => !tools?.length));
     assert.ok(liveBadge, 'the checkpoint is marked while the turn is running');
     assert.deepEqual(lastRequest.messages.filter(({ role }) => role === 'tool').map(({ tool_call_id }) => tool_call_id),
       rounds > folded ? [`work-${rounds}`] : []);
     const checkpoint = lastRequest.messages.findLast(({ content }) => content?.startsWith?.('[SummaryTool]'))?.content;
     assert.match(checkpoint, /Checkpoint of Finding 1/);
+    if (rounds === 1) assert.match(checkpoint, /Finding 1, Finding 99/);
     assert.equal(checkpoint.split('Checkpoint of').length, 2);
     if (rounds > folded) assert.match(JSON.stringify(summaries.at(-1).messages), /Previous handoff:.*Finding 1.*Finding 3/);
     const saved = await page.evaluate(async () => (await import('/js/state.js')).chat().messages.at(-1));
