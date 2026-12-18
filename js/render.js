@@ -373,6 +373,41 @@ export function setRunActive(active) {
   else pinToBottom(box);
 }
 
+// Keep players connected during a redraw. Ordinary DOM removal pauses playback.
+function replaceThread(box, previous, inner) {
+  if (!previous?.dataset.chatId || previous.dataset.chatId !== inner.dataset.chatId ||
+      !previous.querySelector('audio, video')) {
+    box.replaceChildren(inner);
+    return;
+  }
+  const selector = '.media-slot, .md-media, audio:not(.media-slot audio), video:not(.media-slot video)';
+  const key = node => {
+    const mid = node.closest('[data-mid]')?.dataset.mid;
+    const type = node.classList.contains('media-slot') ? 'tool' : node.dataset.media ? 'markdown' : node.localName;
+    return mid && JSON.stringify([mid, type, node.dataset.media || node.getAttribute('src')]);
+  };
+  const slots = new Map();
+  for (const node of inner.querySelectorAll(selector)) {
+    const id = key(node);
+    if (!slots.has(id)) slots.set(id, []);
+    slots.get(id).push(node);
+  }
+  box.append(inner);
+  for (const node of previous.querySelectorAll(selector)) {
+    const id = key(node);
+    const target = id && slots.get(id)?.shift();
+    const player = node.matches('audio, video') ? node : node.querySelector('audio, video');
+    if (!target || !player || player.paused) continue;
+    if (target.parentNode.moveBefore) target.parentNode.moveBefore(node, target);
+    else {
+      target.before(node);
+      player.play().catch(() => {});
+    }
+    target.remove();
+  }
+  previous.remove();
+}
+
 function renderThread() {
   const box = $('thread');
   const c = chat();
@@ -506,7 +541,7 @@ function renderThread() {
   }
   const overflowAnchor = box.style.overflowAnchor;
   if (readingPosition) box.style.overflowAnchor = 'none';
-  box.replaceChildren(inner);
+  replaceThread(box, previous, inner);
   for (const [content, scroll] of thinkingScrolls) {
     content.scrollTop = scroll;
     thinkingPinnedTop.set(content, content.scrollTop);
@@ -1635,6 +1670,7 @@ function mediaRow(media) {
     if (m.kind === 'image') continue;   // the .pics row above already shows it
     const cell = document.createElement('span');
     cell.className = 'media-slot';
+    cell.dataset.media = m.id;
     cell.innerHTML = `<span class="file-chip"><i class="${mediaIcon(m.kind)}"></i> ${esc(m.name || m.kind)} <em>loading…</em></span>`;
     row.appendChild(cell);
     hydrate(cell, m, ids);

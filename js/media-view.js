@@ -125,6 +125,7 @@ export function mediaLinks() {
             if (!url) return gone(alt);
             const player = document.createElement(kind);
             player.className = 'md-media-player ' + kind;
+            player.dataset.media = el.dataset.media;
             player.controls = true;
             player.preload = 'metadata';
             if (kind === 'video') player.playsInline = true;

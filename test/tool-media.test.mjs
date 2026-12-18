@@ -125,6 +125,10 @@ try {
      it — same code path a reopened chat takes. */
   const paint = () => page.evaluate(async (media) => {
     const s = await import('/js/state.js');
+    if (!s.settings.agents.length) {
+      const { normalizeAgentSettings } = await import('/js/agents.mjs');
+      Object.assign(s.settings, normalizeAgentSettings({ ...s.settings, agents: [{ id: 'test', name: 'Test' }], defaultAgentId: 'test' }));
+    }
     if (!s.chat()) s.startChat();
     const call = { id: 'c1', name: 'stub__poster', args: '{}', result: 'the poster is ready', media };
     s.chat().messages = [
@@ -149,6 +153,32 @@ try {
   ok('one media row for the call', card.rowCount === 1 && card.slots === first.media.filter((m) => m.kind !== 'image').length, JSON.stringify(card));
   ok('audio plays inside the card', card.audioSrc.startsWith('blob:') && card.audioPlaying, JSON.stringify(card));
   ok('images stay out of the media row', card.imgs === 0);
+  const uninterrupted = await page.evaluate(async () => {
+    const { chat } = await import('/js/state.js');
+    const { renderThread } = await import('/js/render.js');
+    const player = document.querySelector('.tool-media audio');
+    // The metadata fixture has no samples. Give it two seconds of silence.
+    const bytes = new Uint8Array(44 + 176400);
+    bytes.set(Uint8Array.from(atob('UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA='), c => c.charCodeAt(0)));
+    const header = new DataView(bytes.buffer);
+    header.setUint32(4, bytes.length - 8, true);
+    header.setUint32(40, bytes.length - 44, true);
+    player.src = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+    player.muted = true;
+    await player.play();
+    let paused = false;
+    player.onpause = () => { paused = true; };
+    chat().messages.push({ role: 'user', content: 'next', id: 'u2', ts: Date.now() });
+    renderThread();
+    renderThread();
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const playing = player === document.querySelector('.tool-media audio') && !paused && !player.paused && player.currentTime > 0;
+    player.pause();
+    URL.revokeObjectURL(player.src);
+    chat().messages.pop();
+    return playing;
+  });
+  ok('sending another message keeps the tool player running', uninterrupted);
 
   /* A server that mislabels its parts: a video handed over as `type: 'image'` used
      to be stored as a picture — the model got an image line, and the tool card
